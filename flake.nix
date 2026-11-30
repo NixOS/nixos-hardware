@@ -529,38 +529,7 @@
           rpi5-kernel = (pkgs.callPackage ./raspberry-pi/common/kernel.nix { rpiVersion = 5; });
 
         }
-      ) // (let
-        pkgs = (import nixpkgs {
-          system = "x86_64-linux";
-          crossSystem = "aarch64-linux";
-          overlays = [
-            (import ./phytec/overlay.nix)
-          ];
-        });
-      in {
-        aarch64-linux.am64x-kernel = pkgs.linux-phytec-ti;
-        aarch64-linux.am64x-u-boot = pkgs.u-boot-phycore-am64x-a53;
-        arm-embedded.am64x-u-boot-r5 = pkgs.pkgsCross.arm-embedded.u-boot-phycore-am64x-r5;
-      });
-
-      nixosConfigurations.test = nixpkgs.lib.nixosSystem {
-        modules = [
-          ./phytec/phycore-am64x
-          "${nixpkgs}/nixos/modules/installer/sd-card/sd-image.nix"
-          {
-            services.openssh = {
-              enable = true;
-              settings = {
-                PasswordAuthentication = true;
-                PermitRootLogin = "yes";
-              };
-            };
-            users.users.root.initialPassword = "password";
-            nixpkgs.buildPlatform = "x86_64-linux";
-            nixpkgs.hostPlatform = "aarch64-linux";
-          }
-        ];
-      };
+      );
 
       # Hydra jobset for Raspberry Pi kernels
       hydraJobs = {
