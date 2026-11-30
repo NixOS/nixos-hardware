@@ -10,7 +10,7 @@ buildLinux rec {
   src = fetchFromGitHub {
     owner = "phytec";
     repo = pname;
-    rev = "v${version}-phy3";
+    rev = "v6.18.35-phy3";
     sha256 = "sha256-NB5IXBAuJFkL8gEmv3FhrBrq9QfuJQjnmxNkSEd3cBE=";
   };
   defconfig = "phytec_ti_defconfig";
