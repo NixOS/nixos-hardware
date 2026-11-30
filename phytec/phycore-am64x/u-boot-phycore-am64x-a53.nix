@@ -4,7 +4,7 @@
   stdenv,
   buildPackages,
   arm-trusted-firmware-k3,
-  optee-os-k3-am64x
+  optee-os-k3-am64x,
 }:
 let
   BL31 = "${arm-trusted-firmware-k3}/bl31.bin";

@@ -31,6 +31,8 @@ final: prev: {
   u-boot-phycore-am64x-a53 = final.callPackage ./phycore-am64x/u-boot-phycore-am64x-a53.nix { };
   optee-os-k3-am64x = final.callPackage ./phycore-am64x/optee-os-k3-am64x.nix { };
   pkgsCross.arm-embedded = prev.pkgsCross.arm-embedded // {
-    u-boot-phycore-am64x-r5 = prev.pkgsCross.arm-embedded.callPackage ./phycore-am64x/u-boot-phycore-am64x-r5.nix { };
+    u-boot-phycore-am64x-r5 =
+      prev.pkgsCross.arm-embedded.callPackage ./phycore-am64x/u-boot-phycore-am64x-r5.nix
+        { };
   };
 }

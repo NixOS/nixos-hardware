@@ -18,17 +18,21 @@
   ];
   defconfig = "phycore_am64x_r5_defconfig";
   env = {
-    BINMAN_INDIRS=ti-linux-firmware;
+    BINMAN_INDIRS = ti-linux-firmware;
   };
-}).overrideAttrs (old: {
-  nativeBuildInputs = [
-    (buildPackages.python3.withPackages (ps: with ps; [
-      pyyaml
-      yamllint
-      jsonschema
-      libfdt
-      setuptools
-      pyelftools
-    ]))
-  ] ++ (old.nativeBuildInputs or []);
-})
+}).overrideAttrs
+  (old: {
+    nativeBuildInputs = [
+      (buildPackages.python3.withPackages (
+        ps: with ps; [
+          pyyaml
+          yamllint
+          jsonschema
+          libfdt
+          setuptools
+          pyelftools
+        ]
+      ))
+    ]
+    ++ (old.nativeBuildInputs or [ ]);
+  })

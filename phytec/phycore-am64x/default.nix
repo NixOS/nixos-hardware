@@ -1,5 +1,10 @@
-{ config, options, lib, pkgs, ... }:
-
+{
+  config,
+  options,
+  lib,
+  pkgs,
+  ...
+}:
 let
   uboot-r5 = pkgs.pkgsCross.arm-embedded.u-boot-phycore-am64x-r5;
   uboot-a53 = pkgs.u-boot-phycore-am64x-a53;
@@ -7,7 +12,7 @@ let
   firmware = pkgs.ti-linux-firmware;
   cfg = config.hardware.am64x;
 
-    mkFirmwareFile = firmwareName: source: {
+  mkFirmwareFile = firmwareName: source: {
     inherit firmwareName source;
   };
 
@@ -26,29 +31,24 @@ let
     };
   };
 
-  mkFirmwareOption = default:
+  mkFirmwareOption =
+    default:
     lib.mkOption {
       type = lib.types.nullOr firmwareFileSubmodule;
       inherit default;
       description = "Firmware file to deploy.";
     };
 
-  mkRPCFirmwareOption = name:
-    mkFirmwareOption (
-      mkFirmwareFile name "${firmware}/ti-ipc/am64xx/${name}"
-    );
+  mkRPCFirmwareOption =
+    name: mkFirmwareOption (mkFirmwareFile name "${firmware}/ti-ipc/am64xx/${name}");
 
-  mkPRUFirmwareOption = name:
-    mkFirmwareOption (
-      mkFirmwareFile name null
-    );
+  mkPRUFirmwareOption = name: mkFirmwareOption (mkFirmwareFile name null);
 
-  mkPRUEthernetFirmwareOption = names:
+  mkPRUEthernetFirmwareOption =
+    names:
     lib.mkOption {
       type = lib.types.listOf firmwareFileSubmodule;
-      default = map (name:
-        mkFirmwareFile "ti-pruss/${name}" "${firmware}/ti-pruss/${name}"
-      ) names;
+      default = map (name: mkFirmwareFile "ti-pruss/${name}" "${firmware}/ti-pruss/${name}") names;
       description = "Ethernet firmware files to deploy.";
     };
 in
@@ -116,26 +116,27 @@ in
       hardware = {
         enableAllHardware = lib.mkForce false;
 
-        deviceTree = let
-          dtbName = "k3-am642-phyboard-electra-rdk.dtb";
-        in {
-          name = lib.mkDefault "ti/${dtbName}";
-          filter = lib.mkDefault dtbName;
-        };
+        deviceTree =
+          let
+            dtbName = "k3-am642-phyboard-electra-rdk.dtb";
+          in
+          {
+            name = lib.mkDefault "ti/${dtbName}";
+            filter = lib.mkDefault dtbName;
+          };
 
         firmware = lib.concatLists (
-          lib.mapAttrsToList (name: value:
+          lib.mapAttrsToList (
+            name: value:
             let
-              files = if name == "icssg-ethernet" then
-                value
-              else
-                lib.optional (value != null) value;
+              files = if name == "icssg-ethernet" then value else lib.optional (value != null) value;
             in
             lib.optional (files != [ ]) (
               pkgs.runCommand "firmware-${name}" { } ''
                 mkdir -p $out/lib/firmware
 
-                ${lib.concatMapStringsSep "\n" (file:
+                ${lib.concatMapStringsSep "\n" (
+                  file:
                   lib.optionalString (file.source != null) ''
                     mkdir -p "$out/lib/firmware/${builtins.dirOf file.firmwareName}"
                     cp ${file.source} "$out/lib/firmware/${file.firmwareName}"
@@ -146,7 +147,7 @@ in
           ) cfg.firmware
         );
 
-        firmwareCompression = "none";
+        firmwareCompression = lib.mkDefault "none";
       };
 
       boot = {
@@ -155,7 +156,7 @@ in
           grub.enable = lib.mkForce false;
         };
 
-        kernelPackages = pkgs.linuxPackagesFor kernel;
+        kernelPackages = lib.mkDefault (pkgs.linuxPackagesFor kernel);
 
         kernelParams = [
           "console=ttyS2,115200n8"
@@ -163,17 +164,17 @@ in
         ];
 
         initrd = {
-          includeDefaultModules = false;
+          includeDefaultModules = lib.mkDefault false;
           availableKernelModules = lib.mkForce [ ];
           kernelModules = lib.mkForce [ ];
         };
       };
 
-      image.baseName =
-        "nixos-phycore-am64x-${config.system.nixos.label}-${pkgs.stdenv.hostPlatform.system}";
     }
 
     (lib.mkIf (options ? sdImage) {
+
+      image.baseName = lib.mkDefault "nixos-phycore-am64x-${config.system.nixos.label}-${pkgs.stdenv.hostPlatform.system}";
 
       fileSystems."/boot" = {
         device = "/dev/disk/by-label/BOOT";
@@ -181,9 +182,9 @@ in
       };
 
       sdImage = {
-        compressImage = false;
+        compressImage = lib.mkDefault false;
 
-        firmwareSize = 256;
+        firmwareSize = lib.mkDefault 256;
         firmwarePartitionName = "BOOT";
 
         storePaths = [ ];

@@ -1,4 +1,8 @@
-{ stdenv, buildPackages, fetchFromGitHub }:
+{
+  stdenv,
+  buildPackages,
+  fetchFromGitHub,
+}:
 stdenv.mkDerivation rec {
   pname = "optee_os";
   version = "4.11.0";
@@ -9,10 +13,12 @@ stdenv.mkDerivation rec {
     sha256 = "sha256-d/E1FaP7NmSRQyWx9Gly3QjCW31H+xkiB5Ih8u5n00o=";
   };
   nativeBuildInputs = [
-    (buildPackages.python3.withPackages (ps: with ps; [
-      cryptography
-      pyelftools
-    ]))
+    (buildPackages.python3.withPackages (
+      ps: with ps; [
+        cryptography
+        pyelftools
+      ]
+    ))
     buildPackages.makeWrapper
   ];
 
