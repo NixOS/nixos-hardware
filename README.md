@@ -448,7 +448,7 @@ See code for all available configurations.
 | [Panasonic Let's Note CF-LX3](panasonic/letsnote/cf-lx3)                          | `<nixos-hardware/panasonic/letsnote/cf-lx3>`            | `panasonic-letsnote-cf-lx3`            |
 | [Panasonic Let's Note CF-LX4](panasonic/letsnote/cf-lx4)                          | `<nixos-hardware/panasonic/letsnote/cf-lx4>`            | `letsnote-cf-lx4`                      |
 | [PC Engines APU](pcengines/apu)                                                   | `<nixos-hardware/pcengines/apu>`                        | `pcengines-apu`                        |
-| [phyCORE AM64x)(phytec/phycore-am64x)                                             | `<nixos-hardware/phytec/phycore-am64x>`                 | `phycore-am64x`
+| [phyCORE AM64x](phytec/phycore-am64x)                                             | `<nixos-hardware/phytec/phycore-am64x>`                 | `phycore-am64x`
 | [PINE64 Pinebook Pro](pine64/pinebook-pro/)                                       | `<nixos-hardware/pine64/pinebook-pro>`                  | `pine64-pinebook-pro`                  |
 | [PINE64 RockPro64](pine64/rockpro64/)                                             | `<nixos-hardware/pine64/rockpro64>`                     | `pine64-rockpro64`                     |
 | [PINE64 STAR64](pine64/star64/)                                                   | `<nixos-hardware/pine64/star64>`                        | `pine64-star64`                        |
