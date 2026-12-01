@@ -172,7 +172,7 @@ in
 
     }
 
-    (lib.mkIf (options ? sdImage) {
+    (lib.optionalAttrs (options ? sdImage) {
 
       image.baseName = lib.mkDefault "nixos-phycore-am64x-${config.system.nixos.label}-${pkgs.stdenv.hostPlatform.system}";
 
