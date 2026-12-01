@@ -45,10 +45,15 @@ in
 
     isLTS = true;
 
-    kernelPatches = with pkgs.kernelPatches; [
-      bridge_stp_helper
-      request_key_helper
-    ];
+    kernelPatches =
+      with pkgs.kernelPatches;
+      [
+        bridge_stp_helper
+        request_key_helper
+      ]
+      # From kernel.override, e.g. NixOS' boot.kernelPatches. Read from args, not a
+      # named argument: callPackage would fill that with the pkgs.kernelPatches set.
+      ++ (args.kernelPatches or [ ]);
 
     # Override nixpkgs common-config.nix defaults that conflict with the RPi vendor defconfigs.
     # See: https://github.com/raspberrypi/linux/tree/rpi-6.18.y/arch/arm64/configs
