@@ -303,6 +303,8 @@
           lenovo-thinkpad-t14s = import ./lenovo/thinkpad/t14s;
           lenovo-thinkpad-t14s-amd-gen1 = import ./lenovo/thinkpad/t14s/amd/gen1;
           lenovo-thinkpad-t14s-amd-gen4 = import ./lenovo/thinkpad/t14s/amd/gen4;
+          lenovo-thinkpad-t14s-qualcomm-gen6 = import ./lenovo/thinkpad/t14s/qualcomm/gen6;
+          lenovo-thinkpad-t14s-qualcomm-gen6-oled = import ./lenovo/thinkpad/t14s/qualcomm/gen6/oled;
           lenovo-thinkpad-t410 = import ./lenovo/thinkpad/t410;
           lenovo-thinkpad-t420 = import ./lenovo/thinkpad/t420;
           lenovo-thinkpad-t430 = import ./lenovo/thinkpad/t430;
@@ -366,6 +368,7 @@
           lenovo-yoga-7-14IAH7-hybrid = import ./lenovo/yoga/7/14IAH7/hybrid;
           lenovo-yoga-7-14ILL10 = import ./lenovo/yoga/7/14ILL10;
           lenovo-yoga-7-slim-gen8 = import ./lenovo/yoga/7/slim/gen8;
+          lenovo-yoga-slim-7x = import ./lenovo/yoga/slim/7x;
           letsnote-cf-lx3 = import ./panasonic/letsnote/cf-lx3;
           letsnote-cf-lx4 = import ./panasonic/letsnote/cf-lx4;
           linglong-nova-studio = import ./linglong/nova-studio;
@@ -472,6 +475,7 @@
             import ./common/gpu/intel/comet-lake
           );
           common-cpu-intel-cpu-only = import ./common/cpu/intel/cpu-only.nix;
+          common-cpu-qualcomm-snapdragon-x = import ./common/cpu/qualcomm/snapdragon-x;
           common-gpu-intel-kaby-lake = deprecated "992" "common-gpu-intel-kaby-lake" (
             import ./common/gpu/intel/kaby-lake
           );
