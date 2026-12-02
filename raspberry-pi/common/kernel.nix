@@ -10,9 +10,9 @@
 
 let
   # NOTE: raspberryPiWirelessFirmware should be updated with this
-  modDirVersion = "6.18.50";
-  tag = "stable_20260911";
-  hash = "sha256-rIYYt4AzTZnZO1v8Gv6byJFXm4gQDlColgRSu09/9F4=";
+  modDirVersion = "6.18.65";
+  tag = "stable_20261127";
+  hash = "sha256-VbyXdyMxhWvNv3GGJvs0D330xzc1pwP6IpXpe2Q/o4g=";
   inherit (lib.kernel) freeform yes no;
 in
 (buildLinux (
@@ -45,10 +45,15 @@ in
 
     isLTS = true;
 
-    kernelPatches = with pkgs.kernelPatches; [
-      bridge_stp_helper
-      request_key_helper
-    ];
+    kernelPatches =
+      with pkgs.kernelPatches;
+      [
+        bridge_stp_helper
+        request_key_helper
+      ]
+      # From kernel.override, e.g. NixOS' boot.kernelPatches. Read from args, not a
+      # named argument: callPackage would fill that with the pkgs.kernelPatches set.
+      ++ (args.kernelPatches or [ ]);
 
     # Override nixpkgs common-config.nix defaults that conflict with the RPi vendor defconfigs.
     # See: https://github.com/raspberrypi/linux/tree/rpi-6.18.y/arch/arm64/configs
@@ -83,6 +88,18 @@ in
       PREEMPT = lib.mkForce no;
       PREEMPT_LAZY = lib.mkForce no;
       PREEMPT_VOLUNTARY = lib.mkForce yes;
+    }
+    # These controllers are absent on Pi 1. Nixpkgs' automatic module selection
+    # enables them, but they use division helpers unavailable to 32-bit modules.
+    # https://github.com/NixOS/nixpkgs/issues/464515
+    // lib.optionalAttrs (rpiVersion == 1) {
+      PWM_RP1 = no;
+      I2C_DESIGNWARE_CORE = no;
+      I2C_DESIGNWARE_SLAVE = no;
+      I2C_DESIGNWARE_PLATFORM = no;
+      I2C_DESIGNWARE_PCI = no;
+      VIDEO_RP1_CFE = no;
+      VIDEO_RP1_CFE_DOWNSTREAM = no;
     };
 
     extraMeta =
