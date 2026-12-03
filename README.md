@@ -311,6 +311,8 @@ See code for all available configurations.
 | [Lenovo ThinkPad P1 Gen 3](lenovo/thinkpad/p1/3th-gen)                            | `<nixos-hardware/lenovo/thinkpad/p1/3th-gen>`           | `lenovo-thinkpad-p1-gen3`              |
 | [Lenovo ThinkPad P1 Gen 5](lenovo/thinkpad/p1/gen5)                               | `<nixos-hardware/lenovo/thinkpad/p1/gen5>`              | `lenovo-thinkpad-p1-gen5`              |
 | [Lenovo ThinkPad P1 Gen 5 (Nvidia)](lenovo/thinkpad/p1/gen5/nvidia)               | `<nixos-hardware/lenovo/thinkpad/p1/gen5/nvidia>`       | `lenovo-thinkpad-p1-gen5-nvidia`       |
+| [Lenovo ThinkPad P1 Gen 6](lenovo/thinkpad/p1/gen6)                            | `<nixos-hardware/lenovo/thinkpad/p1/gen6>`           | `lenovo-thinkpad-p1-gen6`             |
+| [Lenovo ThinkPad P1 Gen 6 (Nvidia)](lenovo/thinkpad/p1/gen6/nvidia)            | `<nixos-hardware/lenovo/thinkpad/p1/gen6/nvidia>`    | `lenovo-thinkpad-p1-gen6-nvidia`      |
 | [Lenovo ThinkPad P14s AMD Gen 1](lenovo/thinkpad/p14s/amd/gen1)                   | `<nixos-hardware/lenovo/thinkpad/p14s/amd/gen1>`        | `lenovo-thinkpad-p14s-amd-gen1`        |
 | [Lenovo ThinkPad P14s AMD Gen 2](lenovo/thinkpad/p14s/amd/gen2)                   | `<nixos-hardware/lenovo/thinkpad/p14s/amd/gen2>`        | `lenovo-thinkpad-p14s-amd-gen2`        |
 | [Lenovo ThinkPad P14s AMD Gen 3](lenovo/thinkpad/p14s/amd/gen3)                   | `<nixos-hardware/lenovo/thinkpad/p14s/amd/gen3>`        | `lenovo-thinkpad-p14s-amd-gen3`        |
