@@ -1,0 +1,245 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Thu, 26 Nov 2026 01:12:45 -0500
+Subject: [PATCH 15/36] drm/msm/adreno: restore the GPU state lost across
+ hibernation
+
+A restore from hibernation power cycles the SoC, but several pieces of
+GPU state are only set up once, at init or on the first GPU power up,
+and are then assumed to persist:
+
+ - the RSC and PDC programming done by a6xx_gmu_rpmh_init(),
+ - the zap shader, which TrustZone loads once,
+ - the secure register setup done by a6xx_gmu_secure_init().
+
+The kernel that loads the hibernation image does not necessarily probe
+the GPU at all, so none of this is in place when the restored kernel
+powers the GPU up again. On the Lenovo ThinkPad X13s (A690) every GMU
+resume then fails with "Unable to power on the GPU RSC", the display
+shows whatever was in memory, and the board eventually resets.
+
+Add a restore hook to the adreno GPU functions, call it from the
+restore_noirq callback, and have the a6xx family redo all three on the
+next GPU power up. Keep the PDC mappings so that the RPMh
+initialization can run more than once.
+
+The image also records the RSC as asleep (GMU_STATUS_PDC_SLEEP), from
+the last power collapse before the image was saved. The RSC came out of
+reset with the SoC instead, and does not acknowledge the wake-up request
+that a6xx_rpmh_start() sends for a sleeping RSC: the first GPU power up
+after every restore failed with "Unable to power on the GPU RSC" and only
+the second one worked. Clear the flag so that the first power up after a
+restore starts like the first one after boot.
+---
+ drivers/gpu/drm/msm/adreno/a6xx_gmu.c      | 30 ++++++++++++++++----
+ drivers/gpu/drm/msm/adreno/a6xx_gmu.h      |  3 ++
+ drivers/gpu/drm/msm/adreno/a6xx_gpu.c      | 33 ++++++++++++++++++++--
+ drivers/gpu/drm/msm/adreno/a6xx_gpu.h      |  2 ++
+ drivers/gpu/drm/msm/adreno/adreno_device.c | 16 +++++++++++
+ drivers/gpu/drm/msm/adreno/adreno_gpu.h    |  2 ++
+ 6 files changed, 77 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+index 6d49c51df..7ae44ba71 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -680,9 +680,13 @@ static void a6xx_gmu_rpmh_init(struct a6xx_gmu *gmu)
+ 	if (adreno_is_a8xx(adreno_gpu))
+ 		return;
+ 
+-	pdcptr = devm_platform_ioremap_resource_byname(pdev, "gmu_pdc");
+-	if (IS_ERR(pdcptr))
+-		return;
++	if (!gmu->pdc_mmio) {
++		pdcptr = devm_platform_ioremap_resource_byname(pdev, "gmu_pdc");
++		if (IS_ERR(pdcptr))
++			return;
++		gmu->pdc_mmio = pdcptr;
++	}
++	pdcptr = gmu->pdc_mmio;
+ 
+ 	if (adreno_is_a650_family(adreno_gpu) ||
+ 	    adreno_is_a7xx(adreno_gpu))
+@@ -695,9 +699,13 @@ static void a6xx_gmu_rpmh_init(struct a6xx_gmu *gmu)
+ 		pdc_address_offset = 0x30080;
+ 
+ 	if (!pdc_in_aop) {
+-		seqptr = devm_platform_ioremap_resource_byname(pdev, "gmu_pdc_seq");
+-		if (IS_ERR(seqptr))
+-			return;
++		if (!gmu->pdc_seq_mmio) {
++			seqptr = devm_platform_ioremap_resource_byname(pdev, "gmu_pdc_seq");
++			if (IS_ERR(seqptr))
++				return;
++			gmu->pdc_seq_mmio = seqptr;
++		}
++		seqptr = gmu->pdc_seq_mmio;
+ 	}
+ 
+ 	/* Disable SDE clock gating */
+@@ -1335,6 +1343,16 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
+ 	if (ret)
+ 		goto disable_clk;
+ 
++	/*
++	 * The RSC and the PDC are only programmed at init and keep that
++	 * configuration across GPU power collapse, but not across a power
++	 * cycle of the SoC, as on restore from hibernation.
++	 */
++	if (gmu->rpmh_lost) {
++		gmu->rpmh_lost = false;
++		a6xx_gmu_rpmh_init(gmu);
++	}
++
+ 	/* Read the slice info on A8x GPUs */
+ 	a8xx_gpu_get_slice_info(gpu);
+ 
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gmu.h b/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
+index 3f96b10b5..50fad9935 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.h
+@@ -71,6 +71,9 @@ struct a6xx_gmu {
+ 	void __iomem *mmio;
+ 	u32 mmio_offset;
+ 	void __iomem *rscc;
++	void __iomem *pdc_mmio;
++	void __iomem *pdc_seq_mmio;
++	bool rpmh_lost;
+ 
+ 	int hfi_irq;
+ 	int gmu_irq;
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+index 081e79ea4..f0393781a 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+@@ -1128,18 +1128,41 @@ static int a6xx_ucode_load(struct msm_gpu *gpu)
+ 
+ int a6xx_zap_shader_init(struct msm_gpu *gpu)
+ {
+-	static bool loaded;
++	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(to_adreno_gpu(gpu));
+ 	int ret;
+ 
+-	if (loaded)
++	if (a6xx_gpu->zap_loaded)
+ 		return 0;
+ 
+ 	ret = adreno_zap_shader_load(gpu, GPU_PAS_ID);
+ 
+-	loaded = !ret;
++	a6xx_gpu->zap_loaded = !ret;
+ 	return ret;
+ }
+ 
++static void a6xx_restore(struct adreno_gpu *adreno_gpu)
++{
++	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(adreno_gpu);
++	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
++
++	/*
++	 * TrustZone lost the zap shader, the RSC and the PDC lost the
++	 * configuration programmed at init, and the secure GPU registers
++	 * are back at their reset values.
++	 */
++	a6xx_gpu->zap_loaded = false;
++	gmu->rpmh_lost = true;
++	clear_bit(GMU_STATUS_SECURE_INIT, &gmu->status);
++
++	/*
++	 * The RSC came out of reset with the SoC and was never put to sleep,
++	 * so do not send it the wake-up request of a6xx_rpmh_start(), which it
++	 * does not acknowledge ("Unable to power on the GPU RSC"): start like
++	 * on the first resume after boot.
++	 */
++	clear_bit(GMU_STATUS_PDC_SLEEP, &gmu->status);
++}
++
+ #define A6XX_INT_MASK (A6XX_RBBM_INT_0_MASK_CP_AHB_ERROR | \
+ 		       A6XX_RBBM_INT_0_MASK_RBBM_ATB_ASYNCFIFO_OVERFLOW | \
+ 		       A6XX_RBBM_INT_0_MASK_CP_HW_ERROR | \
+@@ -2827,6 +2850,7 @@ const struct adreno_gpu_funcs a6xx_gpu_funcs = {
+ 	.bus_halt = a6xx_bus_clear_pending_transactions,
+ 	.mmu_fault_handler = a6xx_fault_handler,
+ 	.gx_is_on = a6xx_gmu_gx_is_on,
++	.restore = a6xx_restore,
+ };
+ 
+ const struct adreno_gpu_funcs a6xx_gmuwrapper_funcs = {
+@@ -2861,6 +2885,7 @@ const struct adreno_gpu_funcs a6xx_gmuwrapper_funcs = {
+ 	.bus_halt = a6xx_bus_clear_pending_transactions,
+ 	.mmu_fault_handler = a6xx_fault_handler,
+ 	.gx_is_on = a6xx_gmu_gx_is_on,
++	.restore = a6xx_restore,
+ };
+ 
+ const struct adreno_gpu_funcs a7xx_gpu_funcs = {
+@@ -2898,6 +2923,7 @@ const struct adreno_gpu_funcs a7xx_gpu_funcs = {
+ 	.bus_halt = a6xx_bus_clear_pending_transactions,
+ 	.mmu_fault_handler = a6xx_fault_handler,
+ 	.gx_is_on = a7xx_gmu_gx_is_on,
++	.restore = a6xx_restore,
+ 	.aqe_is_enabled = a6xx_aqe_is_enabled,
+ };
+ 
+@@ -2930,5 +2956,6 @@ const struct adreno_gpu_funcs a8xx_gpu_funcs = {
+ 	.bus_halt = a8xx_bus_clear_pending_transactions,
+ 	.mmu_fault_handler = a8xx_fault_handler,
+ 	.gx_is_on = a8xx_gmu_gx_is_on,
++	.restore = a6xx_restore,
+ 	.aqe_is_enabled = a6xx_aqe_is_enabled,
+ };
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gpu.h b/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
+index b50c57f42..5d1d07e6b 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
+@@ -61,6 +61,8 @@ struct a6xx_info {
+ struct a6xx_gpu {
+ 	struct adreno_gpu base;
+ 
++	bool zap_loaded;
++
+ 	struct drm_gem_object *sqe_bo;
+ 	uint64_t sqe_iova;
+ 	struct drm_gem_object *aqe_bo;
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_device.c b/drivers/gpu/drm/msm/adreno/adreno_device.c
+index 05c77fe27..4efdb4f22 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_device.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_device.c
+@@ -400,8 +400,24 @@ static int adreno_system_resume(struct device *dev)
+ 	return pm_runtime_force_resume(dev);
+ }
+ 
++static int adreno_system_restore_noirq(struct device *dev)
++{
++	struct msm_gpu *gpu = dev_to_gpu(dev);
++	struct adreno_gpu *adreno_gpu;
++
++	if (!gpu)
++		return 0;
++
++	adreno_gpu = to_adreno_gpu(gpu);
++	if (adreno_gpu->funcs->restore)
++		adreno_gpu->funcs->restore(adreno_gpu);
++
++	return 0;
++}
++
+ static const struct dev_pm_ops adreno_pm_ops = {
+ 	SYSTEM_SLEEP_PM_OPS(adreno_system_suspend, adreno_system_resume)
++	.restore_noirq = pm_sleep_ptr(adreno_system_restore_noirq),
+ 	RUNTIME_PM_OPS(adreno_runtime_suspend, adreno_runtime_resume, NULL)
+ };
+ 
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_gpu.h b/drivers/gpu/drm/msm/adreno/adreno_gpu.h
+index 114a40f79..f22ddd6f7 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_gpu.h
++++ b/drivers/gpu/drm/msm/adreno/adreno_gpu.h
+@@ -81,6 +81,8 @@ struct adreno_gpu_funcs {
+ 	int (*mmu_fault_handler)(void *arg, unsigned long iova, int flags, void *data);
+ 	bool (*gx_is_on)(struct adreno_gpu *adreno_gpu);
+ 	bool (*aqe_is_enabled)(struct adreno_gpu *adreno_gpu);
++	/* The hardware and the firmware lost their state, as on hibernation restore */
++	void (*restore)(struct adreno_gpu *adreno_gpu);
+ };
+ 
+ struct adreno_reglist {

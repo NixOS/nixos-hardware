@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Tue, 1 Dec 2026 22:57:48 -0500
+Subject: [PATCH 08/36] PCI: dwc: let the glue driver power the RC off in
+ suspend (7.4 backport)
+
+Backport of the dw_pcie_rp::suspend_poweroff flag from 7.4. With it set,
+dw_pcie_suspend_noirq() sends PME_Turn_Off and waits for L2 even when no
+device below the Root Port can go to D3cold, because the RC is about to
+lose power anyway.
+
+7.3 returns early in that case. "PCI: qcom: power the controller down
+when freezing for hibernation" sets the flag while freezing, so it needs
+this on 7.3.
+---
+ drivers/pci/controller/dwc/pcie-designware-host.c | 11 +++++++++--
+ drivers/pci/controller/dwc/pcie-designware.h      |  2 ++
+ 2 files changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/pci/controller/dwc/pcie-designware-host.c b/drivers/pci/controller/dwc/pcie-designware-host.c
+index f5a38e6fd..b28e0965e 100644
+--- a/drivers/pci/controller/dwc/pcie-designware-host.c
++++ b/drivers/pci/controller/dwc/pcie-designware-host.c
+@@ -1224,14 +1224,21 @@ static int dw_pcie_pme_turn_off(struct dw_pcie *pci)
+ 
+ int dw_pcie_suspend_noirq(struct dw_pcie *pci)
+ {
+-	bool pme_capable = false;
++	bool d3cold, pme_capable = false;
+ 	int ret = 0;
+ 	u32 val;
+ 
+ 	if (!dw_pcie_link_up(pci))
+ 		goto stop_link;
+ 
+-	if (!pci_host_common_d3cold_possible(pci->pp.bridge, &pme_capable))
++	d3cold = pci_host_common_d3cold_possible(pci->pp.bridge, &pme_capable);
++
++	/*
++	 * Enter L2 if D3cold is possible, or if the platform loses RC power
++	 * during suspend (in which case L2 entry is required to notify
++	 * endpoints before power loss, regardless of D3cold support).
++	 */
++	if (!d3cold && !pci->pp.suspend_poweroff)
+ 		return 0;
+ 
+ 	if (pci->pp.ops->pme_turn_off) {
+diff --git a/drivers/pci/controller/dwc/pcie-designware.h b/drivers/pci/controller/dwc/pcie-designware.h
+index 668a5ba1c..f91b548ba 100644
+--- a/drivers/pci/controller/dwc/pcie-designware.h
++++ b/drivers/pci/controller/dwc/pcie-designware.h
+@@ -472,6 +472,8 @@ struct dw_pcie_rp {
+ 	bool			native_ecam;
+ 	bool                    skip_l23_ready;
+ 	bool			skip_pwrctrl_off;
++	/* Set if the RC loses power during suspend */
++	bool                    suspend_poweroff;
+ };
+ 
+ struct dw_pcie_ep_ops {
