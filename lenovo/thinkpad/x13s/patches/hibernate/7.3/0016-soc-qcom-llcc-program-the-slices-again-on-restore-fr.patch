@@ -1,0 +1,220 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Thu, 26 Nov 2026 01:35:00 -0500
+Subject: [PATCH 16/36] soc: qcom: llcc: program the slices again on restore
+ from hibernation
+
+The slice configuration table is programmed once, at probe, and the
+slices are then activated on demand. Neither survives a power cycle of
+the SoC, and the kernel that loads the hibernation image does not
+necessarily probe the LLCC driver. After a resume from hibernation the
+restored kernel therefore runs with an unprogrammed system cache while
+its bookkeeping says the slices are active, and the next activation
+request from a client is a no-op because the slice already has a
+reference.
+
+Program the table again in the restore_noirq callback and activate
+every slice that has users but is reported deactivated. Move the
+activate_on_init handling out of the per-slice programming helpers so
+that the table can be programmed without taking another reference.
+---
+ drivers/soc/qcom/llcc-qcom.c | 123 ++++++++++++++++++++++++++---------
+ 1 file changed, 92 insertions(+), 31 deletions(-)
+
+diff --git a/drivers/soc/qcom/llcc-qcom.c b/drivers/soc/qcom/llcc-qcom.c
+index 733999867..af92156b7 100644
+--- a/drivers/soc/qcom/llcc-qcom.c
++++ b/drivers/soc/qcom/llcc-qcom.c
+@@ -4832,6 +4832,7 @@ static const struct qcom_sct_config x1e80100_cfgs = {
+ };
+ 
+ static struct llcc_drv_data *drv_data = (void *) -EPROBE_DEFER;
++static const struct qcom_llcc_config *llcc_cfg;
+ 
+ /**
+  * llcc_slice_getd - get LLCC slice descriptor
+@@ -5032,7 +5033,6 @@ static int _qcom_llcc_cfg_program(const struct llcc_slice_config *config,
+ 	u32 attr1_val;
+ 	u32 attr0_val;
+ 	u32 max_cap_cacheline;
+-	struct llcc_slice_desc *desc;
+ 
+ 	attr1_val = config->cache_mode;
+ 	attr1_val |= config->probe_target_ways << ATTR1_PROBE_TARGET_WAYS_SHIFT;
+@@ -5180,14 +5180,6 @@ static int _qcom_llcc_cfg_program(const struct llcc_slice_config *config,
+ 			return ret;
+ 	}
+ 
+-	if (config->activate_on_init) {
+-		desc = llcc_slice_getd(config->usecase_id);
+-		if (IS_ERR(desc))
+-			return PTR_ERR(desc);
+-
+-		ret = llcc_slice_activate(desc);
+-	}
+-
+ 	return ret;
+ }
+ 
+@@ -5199,7 +5191,6 @@ static int _qcom_llcc_cfg_program_v6(const struct llcc_slice_config *config,
+ 	u32 attr0_cfg, attr1_cfg, attr2_cfg, attr3_cfg;
+ 	u32 attr0_val, attr1_val, attr2_val, attr3_val;
+ 	u32 slice_offset, reg_offset;
+-	struct llcc_slice_desc *desc;
+ 	u32 wren, wr_cache_en;
+ 	int ret;
+ 
+@@ -5313,24 +5304,36 @@ static int _qcom_llcc_cfg_program_v6(const struct llcc_slice_config *config,
+ 	if (ret)
+ 		return ret;
+ 
+-	if (config->activate_on_init) {
+-		desc = llcc_slice_getd(config->usecase_id);
+-		if (PTR_ERR_OR_ZERO(desc))
+-			return -EINVAL;
++	return ret;
++}
+ 
+-		ret = llcc_slice_activate(desc);
++static int qcom_llcc_program_slices(const struct qcom_llcc_config *cfg)
++{
++	const struct llcc_slice_config *llcc_table = drv_data->cfg;
++	u32 sz = drv_data->cfg_size;
++	int ret;
++	int i;
++
++	for (i = 0; i < sz; i++) {
++		if (drv_data->version >= LLCC_VERSION_6_0_0_0)
++			ret = _qcom_llcc_cfg_program_v6(&llcc_table[i], cfg);
++		else
++			ret = _qcom_llcc_cfg_program(&llcc_table[i], cfg);
++		if (ret)
++			return ret;
+ 	}
+ 
+-	return ret;
++	return 0;
+ }
+ 
+ static int qcom_llcc_cfg_program(struct platform_device *pdev,
+ 				 const struct qcom_llcc_config *cfg)
+ {
+-	int i;
+-	u32 sz;
+-	int ret = 0;
+ 	const struct llcc_slice_config *llcc_table;
++	struct llcc_slice_desc *desc;
++	int ret;
++	u32 sz;
++	int i;
+ 
+ 	sz = drv_data->cfg_size;
+ 	llcc_table = drv_data->cfg;
+@@ -5341,23 +5344,78 @@ static int qcom_llcc_cfg_program(struct platform_device *pdev,
+ 		drv_data->desc[i].slice_size = llcc_table[i].max_cap;
+ 	}
+ 
+-	if (drv_data->version >= LLCC_VERSION_6_0_0_0) {
+-		for (i = 0; i < sz; i++) {
+-			ret = _qcom_llcc_cfg_program_v6(&llcc_table[i], cfg);
+-			if (ret)
+-				return ret;
+-		}
+-	} else {
+-		for (i = 0; i < sz; i++) {
+-			ret = _qcom_llcc_cfg_program(&llcc_table[i], cfg);
+-			if (ret)
+-				return ret;
++	ret = qcom_llcc_program_slices(cfg);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < sz; i++) {
++		if (!llcc_table[i].activate_on_init)
++			continue;
++
++		desc = llcc_slice_getd(llcc_table[i].usecase_id);
++		if (IS_ERR(desc))
++			return PTR_ERR(desc);
++
++		ret = llcc_slice_activate(desc);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++/*
++ * The slice configuration table and the slice activation state do not survive
++ * a power cycle of the SoC, as on resume from hibernation, and the kernel that
++ * loaded the hibernation image may not have programmed them. Program the table
++ * again and activate the slices that have users.
++ */
++static int __maybe_unused qcom_llcc_restore_noirq(struct device *dev)
++{
++	u32 act_ctrl_val = ACT_CTRL_OPCODE_ACTIVATE << ACT_CTRL_OPCODE_SHIFT;
++	struct llcc_slice_desc *desc;
++	u32 status;
++	int ret;
++	int i;
++
++	if (IS_ERR_OR_NULL(drv_data) || !llcc_cfg)
++		return 0;
++
++	ret = qcom_llcc_program_slices(llcc_cfg);
++	if (ret) {
++		dev_err(dev, "failed to program the slices: %d\n", ret);
++		return ret;
++	}
++
++	guard(mutex)(&drv_data->lock);
++	for (i = 0; i < drv_data->cfg_size; i++) {
++		desc = &drv_data->desc[i];
++		if (!refcount_read(&desc->refcount))
++			continue;
++
++		ret = regmap_read(drv_data->bcast_regmap,
++				  LLCC_TRP_STATUSn(desc->slice_id), &status);
++		if (ret)
++			return ret;
++		if (!(status & DEACTIVATE))
++			continue;
++
++		ret = llcc_update_act_ctrl(desc->slice_id, act_ctrl_val,
++					   DEACTIVATE);
++		if (ret) {
++			dev_err(dev, "failed to activate slice %u: %d\n",
++				desc->slice_id, ret);
++			return ret;
+ 		}
+ 	}
+ 
+-	return ret;
++	return 0;
+ }
+ 
++static const struct dev_pm_ops qcom_llcc_pm_ops = {
++	.restore_noirq = pm_sleep_ptr(qcom_llcc_restore_noirq),
++};
++
+ static int qcom_llcc_get_cfg_index(struct platform_device *pdev, u8 *cfg_index, int num_config)
+ {
+ 	int ret;
+@@ -5614,6 +5672,8 @@ static int qcom_llcc_probe(struct platform_device *pdev)
+ 		ret = qcom_llcc_cfg_program(pdev, cfg);
+ 		if (ret)
+ 			goto err;
++
++		llcc_cfg = cfg;
+ 	}
+ 
+ 	drv_data->ecc_irq = platform_get_irq_optional(pdev, 0);
+@@ -5680,6 +5740,7 @@ static struct platform_driver qcom_llcc_driver = {
+ 	.driver = {
+ 		.name = "qcom-llcc",
+ 		.of_match_table = qcom_llcc_of_match,
++		.pm = pm_sleep_ptr(&qcom_llcc_pm_ops),
+ 	},
+ 	.probe = qcom_llcc_probe,
+ 	.remove = qcom_llcc_remove,

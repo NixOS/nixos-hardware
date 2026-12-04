@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Mon, 30 Nov 2026 22:08:00 -0500
+Subject: [PATCH 26/36] usb: core: hcd: initialize the root hub PHYs again
+ after hibernation
+
+The HCD core keeps the root hub PHYs initialized across system suspend
+when the controller may wake the system, and only powers them off. It
+does the same for hibernation, where the PHYs lose their state whatever
+the wakeup setting: the system is powered off, or the kernel that loads
+the image resets them.
+
+The PHYs are reference counted and shared with the controller driver.
+On dwc3 hosts both take a reference, so even with dwc3 taking its own
+reference down at freeze, the PHY driver never sees the last exit and
+is never initialized again on restore. On the Lenovo ThinkPad X13s the
+QMP combo PHY of an empty USB-C port is left unprogrammed after the
+restore and xhci times out resetting the controller:
+
+  xhci-hcd xhci-hcd.4.auto: PM: **** DPM device timeout after 15 seconds; 15 seconds until panic ****
+  ...
+  xhci-hcd xhci-hcd.4.auto: PM: failed to restore: error -110
+
+Pass the PM message down to usb_phy_roothub_suspend() and
+usb_phy_roothub_resume() and exit and init the PHYs in every
+hibernation phase.
+---
+ drivers/usb/core/hcd.c |  6 +++---
+ drivers/usb/core/phy.c | 33 +++++++++++++++++++++++++++------
+ drivers/usb/core/phy.h |  6 ++++--
+ 3 files changed, 34 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/usb/core/hcd.c b/drivers/usb/core/hcd.c
+index 8e8a5f59b..3f777db32 100644
+--- a/drivers/usb/core/hcd.c
++++ b/drivers/usb/core/hcd.c
+@@ -2282,7 +2282,7 @@ int hcd_bus_suspend(struct usb_device *rhdev, pm_message_t msg)
+ 
+ 		if (!PMSG_IS_AUTO(msg))
+ 			usb_phy_roothub_suspend(hcd->self.sysdev,
+-						hcd->phy_roothub);
++						hcd->phy_roothub, msg);
+ 
+ 		/* Did we race with a root-hub wakeup event? */
+ 		if (rhdev->do_remote_wakeup) {
+@@ -2323,7 +2323,7 @@ int hcd_bus_resume(struct usb_device *rhdev, pm_message_t msg)
+ 
+ 	if (!PMSG_IS_AUTO(msg)) {
+ 		status = usb_phy_roothub_resume(hcd->self.sysdev,
+-						hcd->phy_roothub);
++						hcd->phy_roothub, msg);
+ 		if (status)
+ 			return status;
+ 	}
+@@ -2368,7 +2368,7 @@ int hcd_bus_resume(struct usb_device *rhdev, pm_message_t msg)
+ 		}
+ 	} else {
+ 		hcd->state = old_state;
+-		usb_phy_roothub_suspend(hcd->self.sysdev, hcd->phy_roothub);
++		usb_phy_roothub_suspend(hcd->self.sysdev, hcd->phy_roothub, msg);
+ 		dev_dbg(&rhdev->dev, "bus %s fail, err %d\n",
+ 				"resume", status);
+ 		if (status != -ESHUTDOWN)
+diff --git a/drivers/usb/core/phy.c b/drivers/usb/core/phy.c
+index 4d966cc9c..69f7fd339 100644
+--- a/drivers/usb/core/phy.c
++++ b/drivers/usb/core/phy.c
+@@ -335,13 +335,32 @@ void usb_phy_roothub_power_off(struct usb_phy_roothub *phy_roothub)
+ }
+ EXPORT_SYMBOL_GPL(usb_phy_roothub_power_off);
+ 
++/*
++ * The PHYs stay initialized across system suspend when the controller may wake
++ * the system. Across hibernation they lose their state whatever the wakeup
++ * setting (the system is powered off, or the kernel that loads the image resets
++ * them), and the PHY is shared with the controller driver, which takes it down
++ * and up again itself: exit and init the PHYs in every hibernation phase.
++ */
++static bool usb_phy_roothub_keep_init(struct device *controller_dev,
++				      pm_message_t msg)
++{
++	if (msg.event & (PM_EVENT_FREEZE | PM_EVENT_QUIESCE |
++			 PM_EVENT_HIBERNATE | PM_EVENT_THAW |
++			 PM_EVENT_RESTORE | PM_EVENT_RECOVER))
++		return false;
++
++	return device_may_wakeup(controller_dev);
++}
++
+ int usb_phy_roothub_suspend(struct device *controller_dev,
+-			    struct usb_phy_roothub *phy_roothub)
++			    struct usb_phy_roothub *phy_roothub,
++			    pm_message_t msg)
+ {
+ 	usb_phy_roothub_power_off(phy_roothub);
+ 
+ 	/* keep the PHYs initialized so the device can wake up the system */
+-	if (device_may_wakeup(controller_dev))
++	if (usb_phy_roothub_keep_init(controller_dev, msg))
+ 		return 0;
+ 
+ 	return usb_phy_roothub_exit(phy_roothub);
+@@ -349,12 +368,14 @@ int usb_phy_roothub_suspend(struct device *controller_dev,
+ EXPORT_SYMBOL_GPL(usb_phy_roothub_suspend);
+ 
+ int usb_phy_roothub_resume(struct device *controller_dev,
+-			   struct usb_phy_roothub *phy_roothub)
++			   struct usb_phy_roothub *phy_roothub,
++			   pm_message_t msg)
+ {
++	bool keep_init = usb_phy_roothub_keep_init(controller_dev, msg);
+ 	int err;
+ 
+-	/* if the device can't wake up the system _exit was called */
+-	if (!device_may_wakeup(controller_dev)) {
++	/* if the PHYs were not kept initialized _exit was called */
++	if (!keep_init) {
+ 		err = usb_phy_roothub_init(phy_roothub);
+ 		if (err)
+ 			return err;
+@@ -363,7 +384,7 @@ int usb_phy_roothub_resume(struct device *controller_dev,
+ 	err = usb_phy_roothub_power_on(phy_roothub);
+ 
+ 	/* undo _init if _power_on failed */
+-	if (err && !device_may_wakeup(controller_dev))
++	if (err && !keep_init)
+ 		usb_phy_roothub_exit(phy_roothub);
+ 
+ 	return err;
+diff --git a/drivers/usb/core/phy.h b/drivers/usb/core/phy.h
+index 88b49c0ea..f9a6dd46a 100644
+--- a/drivers/usb/core/phy.h
++++ b/drivers/usb/core/phy.h
+@@ -26,8 +26,10 @@ int usb_phy_roothub_power_on(struct usb_phy_roothub *phy_roothub);
+ void usb_phy_roothub_power_off(struct usb_phy_roothub *phy_roothub);
+ 
+ int usb_phy_roothub_suspend(struct device *controller_dev,
+-			    struct usb_phy_roothub *phy_roothub);
++			    struct usb_phy_roothub *phy_roothub,
++			    pm_message_t msg);
+ int usb_phy_roothub_resume(struct device *controller_dev,
+-			   struct usb_phy_roothub *phy_roothub);
++			   struct usb_phy_roothub *phy_roothub,
++			   pm_message_t msg);
+ 
+ #endif /* __USB_CORE_PHY_H_ */

@@ -1,0 +1,289 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Tue, 1 Dec 2026 10:17:21 -0500
+Subject: [PATCH 30/36] firmware: qcom: re-register SHM bridges and app IDs
+ after hibernation
+
+The boot that restores a hibernation image starts the secure world afresh.
+The SHM bridges that the restored kernel created for its TZ memory pools
+before the image was saved no longer exist, and the QSEE apps may have
+been given new IDs. Every SCM call that passes a buffer from one of those
+pools then fails with -EINVAL.
+
+On the Lenovo ThinkPad X13s this breaks the UEFI variable service
+(uefisecapp) after every restore: efivarfs resyncs its variable state,
+every query fails ("qseecom: scm call failed with error -22", 154 times),
+efivarfs drops all variables, and the HibernateLocation variable that
+systemd writes before hibernating cannot be written again, so the next
+hibernation in the same boot cannot be resumed.
+
+Keep a list of TZ memory pools, and have the SCM driver enable SHM bridges
+again and create a new bridge for every pool area in its restore_early
+callback, before any other driver's restore callback runs. Have the
+QSEECOM driver keep its clients and look up their app IDs again in its
+restore callback.
+---
+ drivers/firmware/qcom/qcom_qseecom.c | 64 +++++++++++++++++++++++++++-
+ drivers/firmware/qcom/qcom_scm.c     | 21 +++++++++
+ drivers/firmware/qcom/qcom_tzmem.c   | 57 +++++++++++++++++++++++++
+ drivers/firmware/qcom/qcom_tzmem.h   |  1 +
+ 4 files changed, 142 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/firmware/qcom/qcom_qseecom.c b/drivers/firmware/qcom/qcom_qseecom.c
+index 320ec2a77..6c52585f4 100644
+--- a/drivers/firmware/qcom/qcom_qseecom.c
++++ b/drivers/firmware/qcom/qcom_qseecom.c
+@@ -6,7 +6,9 @@
+  * Copyright (C) 2023 Maximilian Luz <luzmaximilian@gmail.com>
+  */
+ #include <linux/auxiliary_bus.h>
++#include <linux/list.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
+ #include <linux/types.h>
+@@ -19,6 +21,24 @@ struct qseecom_app_desc {
+ 	const char *dev_name;
+ };
+ 
++/* Registered clients, so that their app IDs can be looked up again */
++struct qseecom_client_entry {
++	struct list_head node;
++	struct qseecom_client *client;
++	const char *app_name;
++};
++
++static LIST_HEAD(qseecom_client_entries);
++static DEFINE_MUTEX(qseecom_client_entries_lock);
++
++static void qseecom_client_entry_del(void *data)
++{
++	struct qseecom_client_entry *entry = data;
++
++	guard(mutex)(&qseecom_client_entries_lock);
++	list_del(&entry->node);
++}
++
+ static void qseecom_client_release(struct device *dev)
+ {
+ 	struct qseecom_client *client;
+@@ -38,6 +58,7 @@ static void qseecom_client_remove(void *data)
+ static int qseecom_client_register(struct platform_device *qseecom_dev,
+ 				   const struct qseecom_app_desc *desc)
+ {
++	struct qseecom_client_entry *entry;
+ 	struct qseecom_client *client;
+ 	u32 app_id;
+ 	int ret;
+@@ -75,7 +96,17 @@ static int qseecom_client_register(struct platform_device *qseecom_dev,
+ 	if (ret)
+ 		return ret;
+ 
+-	return 0;
++	entry = devm_kzalloc(&qseecom_dev->dev, sizeof(*entry), GFP_KERNEL);
++	if (!entry)
++		return -ENOMEM;
++
++	entry->client = client;
++	entry->app_name = desc->app_name;
++	scoped_guard(mutex, &qseecom_client_entries_lock)
++		list_add_tail(&entry->node, &qseecom_client_entries);
++
++	return devm_add_action_or_reset(&qseecom_dev->dev,
++					qseecom_client_entry_del, entry);
+ }
+ 
+ /*
+@@ -102,9 +133,40 @@ static int qcom_qseecom_probe(struct platform_device *qseecom_dev)
+ 	return 0;
+ }
+ 
++/*
++ * The secure world is started afresh by the boot that restores a hibernation
++ * image, and the apps may have been given different IDs: look them up again.
++ */
++static int qcom_qseecom_restore(struct device *dev)
++{
++	struct qseecom_client_entry *entry;
++	u32 app_id;
++	int ret;
++
++	guard(mutex)(&qseecom_client_entries_lock);
++
++	list_for_each_entry(entry, &qseecom_client_entries, node) {
++		ret = qcom_scm_qseecom_app_get_id(entry->app_name, &app_id);
++		if (ret) {
++			dev_err(dev, "failed to look up %s after restore: %d\n",
++				entry->app_name, ret);
++			continue;
++		}
++
++		entry->client->app_id = app_id;
++	}
++
++	return 0;
++}
++
++static const struct dev_pm_ops qcom_qseecom_pm_ops = {
++	.restore = qcom_qseecom_restore,
++};
++
+ static struct platform_driver qcom_qseecom_driver = {
+ 	.driver = {
+ 		.name	= "qcom_qseecom",
++		.pm	= pm_sleep_ptr(&qcom_qseecom_pm_ops),
+ 	},
+ 	.probe = qcom_qseecom_probe,
+ };
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+index 3eaa4c9cc..7c341562a 100644
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -2969,11 +2969,32 @@ static const struct of_device_id qcom_scm_dt_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, qcom_scm_dt_match);
+ 
++/*
++ * Restoring from hibernation follows a boot during which the secure world was
++ * started afresh. Register the SHM bridges of the TZ memory pools again before
++ * any driver passes them to the secure world.
++ */
++static int qcom_scm_restore_early(struct device *dev)
++{
++	int ret;
++
++	ret = qcom_tzmem_restore();
++	if (ret)
++		dev_err(dev, "failed to restore SHM bridges: %d\n", ret);
++
++	return ret;
++}
++
++static const struct dev_pm_ops qcom_scm_pm_ops = {
++	.restore_early = qcom_scm_restore_early,
++};
++
+ static struct platform_driver qcom_scm_driver = {
+ 	.driver = {
+ 		.name	= "qcom_scm",
+ 		.of_match_table = qcom_scm_dt_match,
+ 		.suppress_bind_attrs = true,
++		.pm = pm_sleep_ptr(&qcom_scm_pm_ops),
+ 	},
+ 	.probe = qcom_scm_probe,
+ 	.shutdown = qcom_scm_shutdown,
+diff --git a/drivers/firmware/qcom/qcom_tzmem.c b/drivers/firmware/qcom/qcom_tzmem.c
+index f926c1f64..843eb2531 100644
+--- a/drivers/firmware/qcom/qcom_tzmem.c
++++ b/drivers/firmware/qcom/qcom_tzmem.c
+@@ -33,6 +33,7 @@ struct qcom_tzmem_area {
+ };
+ 
+ struct qcom_tzmem_pool {
++	struct list_head list;
+ 	struct gen_pool *genpool;
+ 	struct list_head areas;
+ 	enum qcom_tzmem_policy policy;
+@@ -47,6 +48,8 @@ struct qcom_tzmem_chunk {
+ };
+ 
+ static struct device *qcom_tzmem_dev;
++static LIST_HEAD(qcom_tzmem_pools);
++static DEFINE_MUTEX(qcom_tzmem_pools_lock);
+ static RADIX_TREE(qcom_tzmem_chunks, GFP_ATOMIC);
+ static DEFINE_SPINLOCK(qcom_tzmem_chunks_lock);
+ 
+@@ -67,6 +70,11 @@ static void qcom_tzmem_cleanup_area(struct qcom_tzmem_area *area)
+ 
+ }
+ 
++int qcom_tzmem_restore(void)
++{
++	return 0;
++}
++
+ #elif IS_ENABLED(CONFIG_QCOM_TZMEM_MODE_SHMBRIDGE)
+ 
+ #include <linux/firmware/qcom/qcom_scm.h>
+@@ -190,6 +198,49 @@ static void qcom_tzmem_cleanup_area(struct qcom_tzmem_area *area)
+ 	kfree(handle);
+ }
+ 
++/**
++ * qcom_tzmem_restore() - Register the SHM bridges again after hibernation.
++ *
++ * The secure world is started afresh when the system boots to restore a
++ * hibernation image, so the SHM bridges this kernel created before the image
++ * was saved no longer exist, and every call that passes a buffer from one of
++ * our pools fails with -EINVAL. Enable SHM bridges again and create a new
++ * bridge for every area. The old handles are meaningless now and are simply
++ * overwritten.
++ *
++ * Must be called before any SCM call that uses TZ memory, with no allocation
++ * from the pools running concurrently.
++ *
++ * Return: 0 on success, negative errno on failure.
++ */
++int qcom_tzmem_restore(void)
++{
++	struct qcom_tzmem_area *area;
++	struct qcom_tzmem_pool *pool;
++	int ret;
++
++	if (!qcom_tzmem_using_shm_bridge)
++		return 0;
++
++	ret = qcom_scm_shm_bridge_enable(qcom_tzmem_dev);
++	if (ret)
++		return ret;
++
++	guard(mutex)(&qcom_tzmem_pools_lock);
++
++	list_for_each_entry(pool, &qcom_tzmem_pools, list) {
++		list_for_each_entry(area, &pool->areas, list) {
++			ret = qcom_tzmem_shm_bridge_create(area->paddr,
++							   area->size,
++							   area->priv);
++			if (ret)
++				return ret;
++		}
++	}
++
++	return 0;
++}
++
+ #endif /* CONFIG_QCOM_TZMEM_MODE_SHMBRIDGE */
+ 
+ static int qcom_tzmem_pool_add_memory(struct qcom_tzmem_pool *pool,
+@@ -287,6 +338,9 @@ qcom_tzmem_pool_new(const struct qcom_tzmem_pool_config *config)
+ 		}
+ 	}
+ 
++	scoped_guard(mutex, &qcom_tzmem_pools_lock)
++		list_add_tail(&pool->list, &qcom_tzmem_pools);
++
+ 	return_ptr(pool);
+ }
+ EXPORT_SYMBOL_GPL(qcom_tzmem_pool_new);
+@@ -323,6 +377,9 @@ void qcom_tzmem_pool_free(struct qcom_tzmem_pool *pool)
+ 
+ 	WARN(non_empty, "Freeing TZ memory pool with memory still allocated");
+ 
++	scoped_guard(mutex, &qcom_tzmem_pools_lock)
++		list_del(&pool->list);
++
+ 	list_for_each_entry_safe(area, next, &pool->areas, list) {
+ 		list_del(&area->list);
+ 		qcom_tzmem_cleanup_area(area);
+diff --git a/drivers/firmware/qcom/qcom_tzmem.h b/drivers/firmware/qcom/qcom_tzmem.h
+index 8fa8a3eb9..7135c549c 100644
+--- a/drivers/firmware/qcom/qcom_tzmem.h
++++ b/drivers/firmware/qcom/qcom_tzmem.h
+@@ -9,5 +9,6 @@
+ struct device;
+ 
+ int qcom_tzmem_enable(struct device *dev);
++int qcom_tzmem_restore(void);
+ 
+ #endif /* __QCOM_TZMEM_PRIV_H */

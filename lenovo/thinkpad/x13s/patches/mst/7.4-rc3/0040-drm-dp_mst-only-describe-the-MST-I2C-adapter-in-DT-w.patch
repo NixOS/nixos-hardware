@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Mon, 23 Nov 2026 22:02:29 -0500
+Subject: [PATCH] drm/dp_mst: only describe the MST I2C adapter in DT with an
+ i2c-bus node
+
+drm_dp_mst_register_i2c_bus() gives the remote I2C-over-AUX adapter of
+every MST port the DRM device's OF node. With no "i2c-bus" child,
+of_i2c_register_devices() falls back to walking every child of that node
+and tries to register each one as an I2C client. On msm that is the
+display controller, whose children are its graph ports and OPP table, so
+each MST port logs:
+
+  i2c i2c-30: of_i2c: modalias failure on /soc@0/display-subsystem@ae00000/display-controller@ae01000/ports
+  i2c i2c-30: Failed to create I2C device for /soc@0/display-subsystem@ae00000/display-controller@ae01000/ports
+  i2c i2c-30: of_i2c: invalid reg on /soc@0/display-subsystem@ae00000/display-controller@ae01000/opp-table
+  i2c i2c-30: Failed to create I2C device for /soc@0/display-subsystem@ae00000/display-controller@ae01000/opp-table
+
+The SST DP AUX helper does not set an OF node for its adapter at all.
+Keep the node only when it describes an "i2c-bus" child, the binding the
+I2C core looks for, so a platform that does describe the bus keeps it
+and the controller's own children are no longer probed as I2C devices.
+
+Seen with two monitors behind an MST dock on a ThinkPad X13s (sc8280xp).
+---
+ drivers/gpu/drm/display/drm_dp_mst_topology.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/display/drm_dp_mst_topology.c b/drivers/gpu/drm/display/drm_dp_mst_topology.c
+index b7fce0bf8..44e251686 100644
+--- a/drivers/gpu/drm/display/drm_dp_mst_topology.c
++++ b/drivers/gpu/drm/display/drm_dp_mst_topology.c
+@@ -27,6 +27,7 @@
+ #include <linux/i2c.h>
+ #include <linux/init.h>
+ #include <linux/kernel.h>
++#include <linux/of.h>
+ #include <linux/random.h>
+ #include <linux/sched.h>
+ #include <linux/seq_file.h>
+@@ -5989,6 +5990,7 @@ static int drm_dp_mst_register_i2c_bus(struct drm_dp_mst_port *port)
+ {
+ 	struct drm_dp_aux *aux = &port->aux;
+ 	struct device *parent_dev = port->mgr->dev->dev;
++	struct device_node *bus;
+ 
+ 	aux->ddc.algo = &drm_dp_mst_i2c_algo;
+ 	aux->ddc.algo_data = aux;
+@@ -5997,7 +5999,18 @@ static int drm_dp_mst_register_i2c_bus(struct drm_dp_mst_port *port)
+ 	aux->ddc.owner = THIS_MODULE;
+ 	/* FIXME: set the kdev of the port's connector as parent */
+ 	aux->ddc.dev.parent = parent_dev;
+-	aux->ddc.dev.of_node = parent_dev->of_node;
++
++	/*
++	 * Only hand the DRM device's node to the I2C core if it describes an
++	 * "i2c-bus" child. Without one, of_i2c_register_devices() walks every
++	 * child of the display controller node (ports, OPP tables, ...) as if
++	 * they were I2C clients.
++	 */
++	bus = of_get_child_by_name(parent_dev->of_node, "i2c-bus");
++	if (bus) {
++		aux->ddc.dev.of_node = parent_dev->of_node;
++		of_node_put(bus);
++	}
+ 
+ 	strscpy(aux->ddc.name, aux->name ? aux->name : dev_name(parent_dev),
+ 		sizeof(aux->ddc.name));
