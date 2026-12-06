@@ -185,9 +185,19 @@ in
             # itself on (its sub-options are only valid when it is, and disabling it
             # makes them "unused" and fails the config check), but turn off the
             # engines that actually burn CPU.
+            #
+            # DAMON_STAT is deliberately NOT forced off here.  From 6.17 on,
+            # common-config defines a separate `DAMON_STAT_ENABLED_DEFAULT = no`
+            # and leaves `DAMON_STAT = yes`; forcing `DAMON_STAT = no` makes
+            # DAMON_STAT_ENABLED_DEFAULT an invisible question, which the build's
+            # unused-option check rejects (`error: unused option:
+            # DAMON_STAT_ENABLED_DEFAULT`) -- that failed linux-config-6.18.55 and
+            # cascaded into the whole kernel on 26.11.  On 6.17+ the engine is
+            # compiled in but not started (its default is `no`), so it does not
+            # burn CPU; on older kernels `DAMON_STAT` does not exist at all, so the
+            # old `mkForce no` was a no-op there too.  Leave it to common-config.
             DAMON_RECLAIM = lib.mkForce no;
             DAMON_LRU_SORT = lib.mkForce no;
-            DAMON_STAT = lib.mkForce no;
 
             # NOTE on pruning sound/DRM/media: `SND = lib.mkForce no` and
             # friends do NOT work here, so don't "fix" them back in.  Those
