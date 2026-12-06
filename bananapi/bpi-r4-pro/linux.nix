@@ -149,6 +149,17 @@ in
             name = "arm64-restart-before-efi";
             patch = ./patches/983-arm64-restart-before-efi.patch;
           }
+          # glibc 2.44's aarch64 <asm/sigcontext.h> references __u128 (SVE state).
+          # The kernel host tools that include <signal.h> (resolve_btfids' bundled
+          # git/libsubcmd) then fail on 6.18.55, which does not define __u128 in
+          # tools/include/linux/types.h:
+          #   error: unknown type name '__u128'
+          # 6.18.66 added the typedefs; backport that one-liner so BTF (and the
+          # rest of the kernel) builds against glibc 2.44 without disabling BPF.
+          {
+            name = "tools-types-u128";
+            patch = ./patches/984-tools-types-u128-glibc-2.44.patch;
+          }
         ];
         structuredExtraConfig =
           (prev.structuredExtraConfig or { })
