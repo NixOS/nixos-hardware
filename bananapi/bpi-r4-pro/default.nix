@@ -114,6 +114,51 @@ in
         `CONFIG_EFI_LOADER` enabled, see ./uboot.nix.
       '';
     };
+
+    kernel = {
+      patchBase = lib.mkOption {
+        type = lib.types.str;
+        default = "6.18.55";
+        description = ''
+          Point release the board's kernel patch set is rebased onto (and the
+          `linux-''${patchBase}.tar.xz` that is fetched).
+
+          The patches under `patches/` are rebased onto this exact release; they
+          do not apply to a different 6.18.x, because nixpkgs' `linux_6_18` is a
+          tracking kernel and the OpenWrt delta touches code that moves between
+          point releases (e.g. `pcs-mtk-lynxi.c`).  Changing this means rebasing
+          the patch set and updating {option}`kernel.srcHash` together -- they
+          are one unit.
+        '';
+      };
+
+      srcHash = lib.mkOption {
+        type = lib.types.str;
+        default = "sha256-9BBjgGGhZcEvQquHHS8/zVJVFTWbX67ugJac/4RSTfk=";
+        description = ''
+          Hash of the `linux-''${patchBase}.tar.xz` tarball.  Only meaningful
+          together with {option}`kernel.patchBase`.
+        '';
+      };
+
+      baseKernel = lib.mkOption {
+        type = lib.types.nullOr lib.types.package;
+        default = null;
+        defaultText = lib.literalMD "`pkgsCross.aarch64-multiplatform.linux_6_18`";
+        description = ''
+          Unpatched kernel package the board delta is applied to.  Defaults to
+          nixpkgs' `linux_6_18` from the target package set.
+
+          This option exists because `linux_6_18` is an end-of-life tracking
+          branch: nixpkgs will eventually replace it with a throwing stub, as it
+          already has for 6.16, 6.17, 6.19 and the 7.x series.  The module
+          cannot silently fall back to a newer kernel, because the MT7988 delta
+          only applies to 6.18, so it fails with an explanation naming this
+          option instead.  Set it to a maintained 6.18 package to keep the board
+          alive on such a nixpkgs.
+        '';
+      };
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -348,7 +393,7 @@ in
     #
     # The old code force-disabled every loader here because the vendor U-Boot
     # had no EFI path.  That assumption is what this change removes, so the
-    # disable block is gone; ./efi.nix sets the loaders explicitly.
-    boot.loader.efi.canTouchEfiVariables = lib.mkForce false; # no EFI vars on this board
+    # disable block is gone; ./efi.nix sets the loaders as defaults.
+    boot.loader.efi.canTouchEfiVariables = lib.mkDefault false; # no EFI vars on this board
   };
 }

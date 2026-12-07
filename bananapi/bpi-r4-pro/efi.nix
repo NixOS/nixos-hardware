@@ -68,10 +68,17 @@ in
     ];
 
     # --- systemd-boot ---------------------------------------------------
-    boot.loader.systemd-boot.enable = lib.mkForce true;
+    #
+    # CONTRIBUTING.md: use `mkDefault` for anything the user might reasonably
+    # want to override, and in particular do not force a bootloader choice.  A
+    # board that boots through U-Boot's EFI loader needs an EFI-capable loader,
+    # but that is a default, not an opinion this profile gets to impose -- a
+    # user who wants a different one may set it.  The spacemit/k3-pico-itx
+    # profile, which is the closest precedent, uses mkDefault for all of these.
+    boot.loader.systemd-boot.enable = lib.mkDefault true;
     # No EFI variables on this board: U-Boot's EFI variable store is not
     # persistent here, so bootctl must not try to write BootOrder/Boot####.
-    boot.loader.efi.canTouchEfiVariables = lib.mkForce false;
+    boot.loader.efi.canTouchEfiVariables = lib.mkDefault false;
     # The kernel + initrd live on the ESP so U-Boot's EFI loader can find them
     # without a Linux-visible root filesystem.  The ESP is a dedicated VFAT
     # partition created by ./sd-image.nix and mounted here; systemd-boot treats
@@ -83,9 +90,10 @@ in
     boot.loader.systemd-boot.configurationLimit = lib.mkDefault 20;
 
     # The FIT used to disable every NixOS loader; that was correct then and is
-    # exactly wrong now.  grub/extlinux stay off: systemd-boot is the loader.
-    boot.loader.grub.enable = lib.mkForce false;
-    boot.loader.generic-extlinux-compatible.enable = lib.mkForce false;
+    # exactly wrong now.  grub/extlinux stay off by default: systemd-boot is the
+    # loader this profile ships, and `mkDefault` lets the user choose another.
+    boot.loader.grub.enable = lib.mkDefault false;
+    boot.loader.generic-extlinux-compatible.enable = lib.mkDefault false;
 
     # --- the ESP must exist and be labelled -----------------------------
     fileSystems."/boot" = {
