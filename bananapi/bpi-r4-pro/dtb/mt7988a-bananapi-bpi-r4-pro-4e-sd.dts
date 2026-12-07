@@ -1,3 +1,11 @@
+/*
+ * Banana Pi BPI-R4 Pro 4E (MT7988A), SD-boot variant.
+ *
+ * Flattened devicetree: no #includes and no labels (phandles are numbers).
+ * Provenance, rationale and regeneration steps: see README.md in this
+ * directory.  Compiled by ../default.nix with dtc; the kernel tree's own DTBs
+ * are deliberately not built for this board.
+ */
 /dts-v1/;
 
 / {
