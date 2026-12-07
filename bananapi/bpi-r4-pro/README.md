@@ -165,7 +165,7 @@ Validated on the 4E board:
 - internal-switch 1G jack, MxL86252 2.5G jacks, 10G SFP+ via the patched kernel
 - NVMe root (with `pci=pcie_bus_perf`)
 - reboot resets (watchdog `SWSYSRST_EN` before `SWRST`, `efi=no_runtime` so
-  PSCI owns reset/poweroff, plus the `dev_reboot`/`dev_smc` userspace tools)
+  PSCI owns reset/poweroff, plus the `dev_reboot` userspace helper)
 - Wi-Fi AP: the MT7996 runs hostapd on all three bands (2.4/5/6 GHz), with the
   VAPs bridged onto the tenant VLAN planes and real clients passing traffic
   through them

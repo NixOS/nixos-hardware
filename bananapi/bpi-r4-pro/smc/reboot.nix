@@ -5,7 +5,7 @@
   ...
 }:
 
-# Reliable reboot for the MT7988, plus an OPT-IN diagnostic SMC device.
+# Reliable reboot for the MT7988.
 #
 # WHY
 # ---
@@ -17,21 +17,19 @@
 # So /dev/reboot lets a unit issue exactly that call, at the one safe moment in
 # shutdown.
 #
-# THE TWO DEVICES ARE NOT THE SAME
-# --------------------------------
-#   /dev/reboot  -- always built.  Accepts SYSTEM_RESET / SYSTEM_OFF and
-#                   nothing else: no function number, no arguments.  It cannot
-#                   express an arbitrary SMC, so installing it adds no attack
-#                   surface beyond the reboot(2) syscall that already exists.
+# WHAT THIS DEVICE CAN EXPRESS
+# ----------------------------
+# /dev/reboot accepts SYSTEM_RESET / SYSTEM_OFF and nothing else: no function
+# number, no arguments.  It cannot express an arbitrary SMC, so installing it
+# adds no attack surface beyond the reboot(2) syscall that already exists --
+# which is why it is the only SMC-adjacent device this module ships.
 #
-#   /dev/smc     -- OPT-IN, OFF BY DEFAULT.  Issues SMC #0 with a caller-chosen
-#                   function id and six arguments.  That is a genuine
-#                   root -> EL3 hole: BL31 dispatches MediaTek's SIP range
-#                   without validation, and those handlers touch eFuses, devapc
-#                   and secure-boot state, so a wrong call can brick the SoC
-#                   permanently.  It exists for diagnosis only (it is how the
-#                   reset behaviour above was measured); never enable it on a
-#                   machine you are not actively debugging.
+# (A diagnostic /dev/smc that forwarded a caller-chosen function id and six
+# arguments to BL31 was removed before submission: MediaTek's SIP range is
+# dispatched by BL31 without validation and its handlers reach eFuses, devapc
+# and secure-boot state, so a wrong call can brick the SoC permanently.  It is
+# a debugging primitive, not a hardware-quirk workaround, and does not belong
+# in a profile that users are expected to enable and keep.)
 #
 # SSD SAFETY (reboot device)
 # --------------------------
@@ -65,8 +63,6 @@ let
   src = pkgs.runCommandLocal "bpi-r4-pro-smc-src" { } ''
     mkdir -p $out
     cp ${./dev_reboot.c} $out/dev_reboot.c
-    cp ${./dev_smc.c} $out/dev_smc.c
-    cp ${./smcctl.c} $out/smcctl.c
     cp ${./rebootctl.c} $out/rebootctl.c
     cp ${./Makefile} $out/Makefile
   '';
@@ -132,11 +128,6 @@ let
   devReboot = buildIt "dev_reboot" [ "rebootctl" ] ''
     install -Dm755 rebootctl $out/bin/rebootctl
   '';
-
-  # Unrestricted: arbitrary SMC.  Diagnostic only, opt-in.
-  devSmc = buildIt "dev_smc" [ "smcctl" ] ''
-    install -Dm755 smcctl $out/bin/smcctl
-  '';
 in
 {
   options.hardware.bananapi.bpi-r4-pro = {
@@ -145,66 +136,30 @@ in
       the /dev/reboot device and a shutdown unit that resets the MT7988 via PSCI
       instead of relying on the kernel's own reset path
     '';
-
-    smcDevice = {
-      enable = lib.mkOption {
-        type = lib.types.bool;
-        default = false;
-        description = ''
-          Install /dev/smc, which issues an SMC with a CALLER-CHOSEN function
-          id and six arguments.
-
-          SECURITY: this is a root -> EL3 hole.  BL31 dispatches MediaTek's SIP
-          function range without validating arguments, and those handlers
-          touch eFuses, devapc and secure-boot state -- a wrong call can brick
-          the SoC permanently, beyond recovery from the SD card.
-
-          It exists for diagnosing BL31 behaviour.  Enable it only while
-          actively debugging, and build it by hand (see hardware-tools/dev-smc)
-          rather than leaving it in a generation.
-        '';
-      };
-    };
   };
 
   config = lib.mkIf cfg.enable (
-    lib.mkMerge [
-      (lib.mkIf cfg.smcReboot.enable {
-        boot.extraModulePackages = [ devReboot ];
-        boot.kernelModules = [ "dev_reboot" ];
+    lib.mkIf cfg.smcReboot.enable {
+      boot.extraModulePackages = [ devReboot ];
+      boot.kernelModules = [ "dev_reboot" ];
 
-        systemd.services.mt7988-smc-reboot = {
-          description = "Reset the MT7988 via BL31 after filesystems are down";
-          wantedBy = [ "reboot.target" ];
-          after = [
-            "umount.target"
-            "final.target"
-          ];
-          before = [ "systemd-reboot.service" ];
-          serviceConfig = {
-            Type = "oneshot";
-            RemainAfterExit = true;
-            ExecStart = "${devReboot}/bin/rebootctl reset";
-            # The SMC does not return on success; if it does, do not hold up the
-            # normal path for long.
-            TimeoutStartSec = "20s";
-          };
-        };
-      })
-
-      (lib.mkIf cfg.smcDevice.enable {
-        warnings = [
-          ''
-            hardware.bananapi.bpi-r4-pro.smcDevice is enabled: /dev/smc accepts an
-            arbitrary SMC function id from root and forwards it to BL31.  A wrong
-            call can permanently brick the SoC (eFuse/devapc are reachable through
-            MediaTek's SIP range).  Disable this outside active debugging.
-          ''
+      systemd.services.mt7988-smc-reboot = {
+        description = "Reset the MT7988 via BL31 after filesystems are down";
+        wantedBy = [ "reboot.target" ];
+        after = [
+          "umount.target"
+          "final.target"
         ];
-        boot.extraModulePackages = [ devSmc ];
-        boot.kernelModules = [ "dev_smc" ];
-        environment.systemPackages = [ devSmc ];
-      })
-    ]
+        before = [ "systemd-reboot.service" ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          ExecStart = "${devReboot}/bin/rebootctl reset";
+          # The SMC does not return on success; if it does, do not hold up the
+          # normal path for long.
+          TimeoutStartSec = "20s";
+        };
+      };
+    }
   );
 }
