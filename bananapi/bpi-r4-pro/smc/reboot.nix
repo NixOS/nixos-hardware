@@ -88,6 +88,16 @@ let
         #   Makefile.modfinal:57: dev_reboot.ko] Error 127
         # which failed dev_reboot -> linux-6.18.55-modules -> the whole closure.
         pkgs.pahole
+        # nixpkgs 26.11 signs modules with kmodigest (`cmd_sign` in
+        # common-flags.nix) and `build.nix` concatenates each module's
+        # `<module>.ko.cer` into the tree's modules.cer:
+        #   sed 's/$/\.cer/' modules.order | xargs cat > modules.cer
+        # An out-of-tree module built here is in modules.order but kbuild never
+        # ran cmd_sign for it, so the concatenation fails with
+        #   cat: kernel/drivers/misc/dev_reboot.ko.cer: No such file or directory
+        # and the whole linux-*-modules derivation dies (exit 123). Generate the
+        # same certificate here and install it beside the .ko.
+        pkgs.kmodigest
       ];
 
       buildPhase = ''
@@ -101,6 +111,9 @@ let
         ${lib.concatMapStringsSep "\n" (t: ''
           $CC -O2 -Wall -o ${t} ${t}.c
         '') tools}
+        # Emit the per-module kmodigest certificate (dev_reboot.ko.cer) that the
+        # kernel-modules merge expects for every module in modules.order.
+        kmodigest ${pname}.ko
         runHook postBuild
       '';
 
@@ -108,6 +121,8 @@ let
         runHook preInstall
         install -Dm644 ${pname}.ko \
           $out/lib/modules/${kernel.modDirVersion}/kernel/drivers/misc/${pname}.ko
+        install -Dm644 ${pname}.ko.cer \
+          $out/lib/modules/${kernel.modDirVersion}/kernel/drivers/misc/${pname}.ko.cer
         ${extra}
         runHook postInstall
       '';
