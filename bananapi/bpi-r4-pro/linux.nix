@@ -1,4 +1,5 @@
 {
+  config,
   lib,
   pkgs,
   ...
@@ -20,6 +21,8 @@
 # patches/openwrt-mt7988-net-6.18.55.patch, GPL-2.0, via the
 # ly4096x/BananaPi-R4-Pro-8X-OS tree).
 let
+  cfg = config.hardware.bananapi.bpi-r4-pro;
+
   # The patch set in ./patches is rebased onto linux 6.18.5.
   #
   # `pkgs.linux_6_18` is mainline.nix, a TRACKING kernel: its version comes from
@@ -39,12 +42,44 @@ let
   #
   # Moving to a newer 6.18.x means rebasing the patch set and bumping
   # patchBase together -- they are one unit.
-  patchBase = "6.18.55";
+  #
+  # patchBase/srcHash/baseKernel are options (declared in ./default.nix beside
+  # the other board options) so a user can move the pin, and so that the
+  # failure mode when nixpkgs drops 6.18 is a sentence naming this profile
+  # instead of a bare `linux_6_18` throw from deep inside the kernel build.
+  patchBase = cfg.kernel.patchBase;
 
   # The package set whose artifacts are built FOR THE BOARD.  In a cross build
   # (`pkgs` = build packages) that is pkgsCross; on a native aarch64 host it is
   # `pkgs` itself, so an on-board rebuild gets the same package.
   kernelPkgs = pkgs.pkgsCross.aarch64-multiplatform or pkgs;
+
+  # `linux_6_18` is mainline.nix, an end-of-life tracking branch.  When nixpkgs
+  # removes it the attribute becomes a `throw`, so probe it rather than
+  # trusting `pkgs ? linux_6_18`, and name the option that fixes it.
+  defaultBaseKernel =
+    let
+      probed = builtins.tryEval (kernelPkgs.linux_6_18 or null);
+    in
+    if probed.success then probed.value else null;
+
+  resolvedBaseKernel =
+    if cfg.kernel.baseKernel != null then
+      cfg.kernel.baseKernel
+    else if defaultBaseKernel != null then
+      defaultBaseKernel
+    else
+      throw ''
+        hardware.bananapi.bpi-r4-pro: this nixpkgs no longer provides a usable
+        `linux_6_18` kernel, and the board's MT7988 networking delta is rebased
+        on the 6.18 series, so it cannot simply be moved to a newer kernel.
+
+        Either set
+          hardware.bananapi.bpi-r4-pro.kernel.baseKernel
+        to a maintained 6.18 kernel package (for example one taken from an
+        older nixpkgs pinned as a separate flake input), or stop importing
+        this profile.
+      '';
   # NOTE: this must be merged into ONE override below.  A second
   # `baseKernel.override { ... }` REPLACES argsOverride wholesale and silently
   # loses the pin (that is exactly how the version stayed at 6.18.62).
@@ -68,7 +103,7 @@ in
       # `override ((prev: {...}).overrideAttrs) (prev: {...})`, and
       # linuxPackagesFor then receives a function ("expected a set but found a
       # function").
-      (kernelPkgs.linux_6_18.override (prev: {
+      (resolvedBaseKernel.override (prev: {
         # Pin the base kernel: linux_6_18 is mainline.nix and tracks 6.18.x
         # from kernels-org.json, so it drifts to a new point release whenever
         # nixpkgs moves.  mainline.nix applies argsOverride AFTER the
@@ -79,7 +114,7 @@ in
           modDirVersion = patchBase;
           src = kernelPkgs.fetchurl {
             url = "mirror://kernel/linux/kernel/v6.x/linux-${patchBase}.tar.xz";
-            hash = "sha256-9BBjgGGhZcEvQquHHS8/zVJVFTWbX67ugJac/4RSTfk=";
+            hash = cfg.kernel.srcHash;
           };
         };
         # Do NOT build the kernel tree's device trees.
