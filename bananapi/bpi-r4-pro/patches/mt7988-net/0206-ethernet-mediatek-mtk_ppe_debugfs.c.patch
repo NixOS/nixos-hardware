@@ -1,0 +1,12 @@
+diff -ruN -x '*.rej' -x '*.orig' -x include-prefixes k618p/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c k618/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c	2026-10-03 12:39:03.000000000 +0200
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c	2026-10-09 04:14:27.284506765 +0200
+@@ -97,7 +97,7 @@
+ 		if (bind && state != MTK_FOE_STATE_BIND)
+ 			continue;
+ 
+-		acct = mtk_foe_entry_get_mib(ppe, i, NULL);
++		acct = mtk_ppe_mib_entry_read(ppe, i);
+ 
+ 		type = mtk_get_ib1_pkt_type(ppe->eth, entry->ib1);
+ 		seq_printf(m, "%05x %s %7s", i,

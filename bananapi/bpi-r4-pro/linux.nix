@@ -17,9 +17,8 @@
 #
 # We therefore build nixpkgs' linux_6_18 with the curated OpenWrt MT7988
 # networking delta (mtk_eth_soc USXGMII + DSA mxl862xx + PCS mtk-usxgmii/lynxi)
-# applied, rebased onto nixpkgs' 6.18.55 (see
-# patches/openwrt-mt7988-net-6.18.55.patch, GPL-2.0, via the
-# ly4096x/BananaPi-R4-Pro-8X-OS tree).
+# applied, rebased onto nixpkgs' 6.18.55 (see patches/mt7988-net/, GPL-2.0, via
+# the ly4096x/BananaPi-R4-Pro-8X-OS tree).
 let
   cfg = config.hardware.bananapi.bpi-r4-pro;
 
@@ -83,6 +82,23 @@ let
   # NOTE: this must be merged into ONE override below.  A second
   # `baseKernel.override { ... }` REPLACES argsOverride wholesale and silently
   # loses the pin (that is exactly how the version stayed at 6.18.62).
+
+  # The curated MT7988 networking delta, one patch per source file under
+  # ./patches/mt7988-net/.  It used to be a single 16,942-line
+  # `openwrt-mt7988-net-6.18.55.patch`; that is unreviewable and gives no
+  # bisectable unit when one driver regresses.  The numeric prefix fixes the
+  # application order, so the list is read from the directory instead of being
+  # repeated here (and cannot drift out of sync with the files).
+  mt7988NetPatches =
+    let
+      dir = ./patches/mt7988-net;
+      names = builtins.attrNames (builtins.readDir dir);
+      patches = lib.sort (a: b: a < b) (builtins.filter (n: lib.hasSuffix ".patch" n) names);
+    in
+    map (n: {
+      name = "mt7988-net/${lib.removeSuffix ".patch" n}";
+      patch = dir + "/${n}";
+    }) patches;
 in
 {
   # `pkgs` here is the MODULE's package set.  When the host is cross-built
@@ -127,75 +143,74 @@ in
         # resulting package (verified: `builtins.tryEval pkg.buildDTBs` ->
         # missing).  Overriding the resolved `buildFlags`/`installFlags` lists
         # instead works because those are final attributes.
-        kernelPatches = (prev.kernelPatches or [ ]) ++ [
-          {
-            name = "openwrt-mt7988-net";
-            patch = ./patches/openwrt-mt7988-net-6.18.55.patch;
-          }
-          # mt7530-mdio.c must match the delta's reworked mtk_pcs_lynxi_create()
-          # signature (dev, fwnode, regmap, ana_rgc3), otherwise it is a real
-          # incompatible-pointer/int-conversion bug on the lan5 SerDes PCS path.
-          {
-            name = "mt7530-pcs-lynxi-sig";
-            patch = ./patches/980-mt7530-match-mtk-pcs-lynxi-create-signature.patch;
-          }
-          # AS21010 10G PHY (the 10G RJ45 WAN/combo) fixes from the same OpenWrt
-          # tree: handle pipelined C45 reads, force a pipelined no-op aneg, and
-          # fix a warm-reboot pipeline lag.
-          {
-            name = "as21xxx-pipelined-aneg";
-            patch = ./patches/976-as21xxx-bind-force-pipelined-noop-aneg.patch;
-          }
-          {
-            name = "as21xxx-warmreboot";
-            patch = ./patches/979-as21xxx-warmreboot-fix.patch;
-          }
-          # mtk USXGMII PCS: do not reset the line side after link-up.
-          {
-            name = "pcs-mtk-usxgmii-no-reset";
-            patch = ./patches/977-pcs-mtk-usxgmii-no-reset-after-linkup.patch;
-          }
-          # Netdev-watchdog recovery: a queue stalled WITHOUT an FE error must
-          # recover that netdev alone (stop/start) instead of either doing
-          # nothing (the old early return left the port dead until cold boot) or
-          # resetting the whole FE and bouncing every MAC (WAN included).
-          {
-            name = "mtk-eth-tx-timeout-single-dev-recovery";
-            patch = ./patches/981-mtk-eth-do-not-reset-all-macs-on-tx-timeout.patch;
-          }
-          # Warm-reset poll fix for MT7988: the FE clears RSTCTRL_FE
-          # asynchronously, so polling for the asserted bit times out on every
-          # recovery attempt and the cold-reset fallback leaves the MACs down
-          # ("warm reset failed", total outage until reboot).  Poll for the
-          # deasserted state instead (OpenWrt mtk_eth_soc form).
-          {
-            name = "mtk-eth-warm-reset-poll-fix";
-            patch = ./patches/982-mtk-eth-warm-reset-fix.patch;
-          }
-          # Warm reboot hangs on this board.  arm64 machine_restart() calls
-          # efi_reboot() first, and U-Boot's EFI runtime advertises
-          # EFI_RT_SUPPORTED_RESET_SYSTEM, so efi.reset_system() is trusted to
-          # reset the SoC -- which it does not do reliably -- and the PSCI
-          # restart handler behind it is never reached.  Run the restart chain
-          # first and keep EFI as the fallback.  `efi=no_runtime` does not help:
-          # the kernel still remaps EFI services (dmesg: "Remapping and enabling
-          # EFI services").
-          {
-            name = "arm64-restart-before-efi";
-            patch = ./patches/983-arm64-restart-before-efi.patch;
-          }
-          # glibc 2.44's aarch64 <asm/sigcontext.h> references __u128 (SVE state).
-          # The kernel host tools that include <signal.h> (resolve_btfids' bundled
-          # git/libsubcmd) then fail on 6.18.55, which does not define __u128 in
-          # tools/include/linux/types.h:
-          #   error: unknown type name '__u128'
-          # 6.18.66 added the typedefs; backport that one-liner so BTF (and the
-          # rest of the kernel) builds against glibc 2.44 without disabling BPF.
-          {
-            name = "tools-types-u128";
-            patch = ./patches/984-tools-types-u128-glibc-2.44.patch;
-          }
-        ];
+        kernelPatches =
+          (prev.kernelPatches or [ ])
+          ++ mt7988NetPatches
+          ++ [
+            # mt7530-mdio.c must match the delta's reworked mtk_pcs_lynxi_create()
+            # signature (dev, fwnode, regmap, ana_rgc3), otherwise it is a real
+            # incompatible-pointer/int-conversion bug on the lan5 SerDes PCS path.
+            {
+              name = "mt7530-pcs-lynxi-sig";
+              patch = ./patches/980-mt7530-match-mtk-pcs-lynxi-create-signature.patch;
+            }
+            # AS21010 10G PHY (the 10G RJ45 WAN/combo) fixes from the same OpenWrt
+            # tree: handle pipelined C45 reads, force a pipelined no-op aneg, and
+            # fix a warm-reboot pipeline lag.
+            {
+              name = "as21xxx-pipelined-aneg";
+              patch = ./patches/976-as21xxx-bind-force-pipelined-noop-aneg.patch;
+            }
+            {
+              name = "as21xxx-warmreboot";
+              patch = ./patches/979-as21xxx-warmreboot-fix.patch;
+            }
+            # mtk USXGMII PCS: do not reset the line side after link-up.
+            {
+              name = "pcs-mtk-usxgmii-no-reset";
+              patch = ./patches/977-pcs-mtk-usxgmii-no-reset-after-linkup.patch;
+            }
+            # Netdev-watchdog recovery: a queue stalled WITHOUT an FE error must
+            # recover that netdev alone (stop/start) instead of either doing
+            # nothing (the old early return left the port dead until cold boot) or
+            # resetting the whole FE and bouncing every MAC (WAN included).
+            {
+              name = "mtk-eth-tx-timeout-single-dev-recovery";
+              patch = ./patches/981-mtk-eth-do-not-reset-all-macs-on-tx-timeout.patch;
+            }
+            # Warm-reset poll fix for MT7988: the FE clears RSTCTRL_FE
+            # asynchronously, so polling for the asserted bit times out on every
+            # recovery attempt and the cold-reset fallback leaves the MACs down
+            # ("warm reset failed", total outage until reboot).  Poll for the
+            # deasserted state instead (OpenWrt mtk_eth_soc form).
+            {
+              name = "mtk-eth-warm-reset-poll-fix";
+              patch = ./patches/982-mtk-eth-warm-reset-fix.patch;
+            }
+            # Warm reboot hangs on this board.  arm64 machine_restart() calls
+            # efi_reboot() first, and U-Boot's EFI runtime advertises
+            # EFI_RT_SUPPORTED_RESET_SYSTEM, so efi.reset_system() is trusted to
+            # reset the SoC -- which it does not do reliably -- and the PSCI
+            # restart handler behind it is never reached.  Run the restart chain
+            # first and keep EFI as the fallback.  `efi=no_runtime` does not help:
+            # the kernel still remaps EFI services (dmesg: "Remapping and enabling
+            # EFI services").
+            {
+              name = "arm64-restart-before-efi";
+              patch = ./patches/983-arm64-restart-before-efi.patch;
+            }
+            # glibc 2.44's aarch64 <asm/sigcontext.h> references __u128 (SVE state).
+            # The kernel host tools that include <signal.h> (resolve_btfids' bundled
+            # git/libsubcmd) then fail on 6.18.55, which does not define __u128 in
+            # tools/include/linux/types.h:
+            #   error: unknown type name '__u128'
+            # 6.18.66 added the typedefs; backport that one-liner so BTF (and the
+            # rest of the kernel) builds against glibc 2.44 without disabling BPF.
+            {
+              name = "tools-types-u128";
+              patch = ./patches/984-tools-types-u128-glibc-2.44.patch;
+            }
+          ];
         structuredExtraConfig =
           (prev.structuredExtraConfig or { })
           // (with lib.kernel; {

@@ -1,6 +1,6 @@
 mt7530: update mtk_pcs_lynxi_create() call to the reworked signature
 
-The curated OpenWrt MT7988 net delta (openwrt-mt7988-net.patch) reworks
+The curated OpenWrt MT7988 net delta (patches/mt7988-net/) reworks
 pcs-mtk-lynxi: mtk_pcs_lynxi_create() gained a `struct fwnode_handle *fwnode`
 2nd parameter and dropped the trailing arg, becoming
 

@@ -1,0 +1,1895 @@
+diff -ruN -x '*.rej' -x '*.orig' -x include-prefixes k618p/drivers/net/ethernet/mediatek/mtk_eth_soc.c k618/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c	2026-10-03 12:39:03.000000000 +0200
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c	2026-10-11 03:15:54.525539984 +0200
+@@ -18,14 +18,20 @@
+ #include <linux/if_vlan.h>
+ #include <linux/reset.h>
+ #include <linux/tcp.h>
++#include <linux/ip.h>
++#include <linux/ipv6.h>
+ #include <linux/interrupt.h>
+ #include <linux/pinctrl/devinfo.h>
+ #include <linux/phylink.h>
+ #include <linux/pcs/pcs-mtk-lynxi.h>
++#include <linux/pcs/pcs.h>
++#include <linux/phy/phy.h>
+ #include <linux/jhash.h>
+ #include <linux/bitfield.h>
+ #include <net/dsa.h>
+ #include <net/dst_metadata.h>
++#include <net/gso.h>
++#include <net/checksum.h>
+ #include <net/page_pool/helpers.h>
+ #include <linux/genalloc.h>
+ 
+@@ -43,6 +49,11 @@
+ 				  offsetof(struct mtk_hw_stats, xdp_stats.x) / \
+ 				  sizeof(u64) }
+ 
++#define RX_DESC_OFS(eth, i) \
++	((i) << (eth)->soc->rx.desc_shift)
++#define TX_DESC_OFS(eth, i) \
++	((i) << (eth)->soc->tx.desc_shift)
++
+ static const struct mtk_reg_map mtk_reg_map = {
+ 	.tx_irq_mask		= 0x1a1c,
+ 	.tx_irq_status		= 0x1a18,
+@@ -64,6 +75,7 @@
+ 		.rx_ptr		= 0x1900,
+ 		.rx_cnt_cfg	= 0x1904,
+ 		.qcrx_ptr	= 0x1908,
++		.page		= 0x19f0,
+ 		.glo_cfg	= 0x1a04,
+ 		.rst_idx	= 0x1a08,
+ 		.delay_irq	= 0x1a0c,
+@@ -130,6 +142,7 @@
+ 		.rx_ptr		= 0x4500,
+ 		.rx_cnt_cfg	= 0x4504,
+ 		.qcrx_ptr	= 0x4508,
++		.page		= 0x45f0,
+ 		.glo_cfg	= 0x4604,
+ 		.rst_idx	= 0x4608,
+ 		.delay_irq	= 0x460c,
+@@ -181,6 +194,7 @@
+ 		.rx_ptr		= 0x4500,
+ 		.rx_cnt_cfg	= 0x4504,
+ 		.qcrx_ptr	= 0x4508,
++		.page		= 0x45f0,
+ 		.glo_cfg	= 0x4604,
+ 		.rst_idx	= 0x4608,
+ 		.delay_irq	= 0x460c,
+@@ -514,23 +528,28 @@
+ 		MTK_GSW_CFG);
+ }
+ 
+-static struct phylink_pcs *mtk_mac_select_pcs(struct phylink_config *config,
+-					      phy_interface_t interface)
++static bool mtk_check_gmac23_idle(struct mtk_mac *mac)
+ {
+-	struct mtk_mac *mac = container_of(config, struct mtk_mac,
+-					   phylink_config);
+-	struct mtk_eth *eth = mac->hw;
+-	unsigned int sid;
++	u32 mac_fsm, gdm_fsm;
+ 
+-	if (interface == PHY_INTERFACE_MODE_SGMII ||
+-	    phy_interface_mode_is_8023z(interface)) {
+-		sid = (MTK_HAS_CAPS(eth->soc->caps, MTK_SHARED_SGMII)) ?
+-		       0 : mac->id;
++	mac_fsm = mtk_r32(mac->hw, MTK_MAC_FSM(mac->id));
+ 
+-		return eth->sgmii_pcs[sid];
+-	}
++	switch (mac->id) {
++	case MTK_GMAC2_ID:
++		gdm_fsm = mtk_r32(mac->hw, MTK_FE_GDM2_FSM);
++		break;
++	case MTK_GMAC3_ID:
++		gdm_fsm = mtk_r32(mac->hw, MTK_FE_GDM3_FSM);
++		break;
++	default:
++		return true;
++	};
+ 
+-	return NULL;
++	if ((mac_fsm & 0xFFFF0000) == 0x01010000 &&
++	    (gdm_fsm & 0xFFFF0000) == 0x00000000)
++		return true;
++
++	return false;
+ }
+ 
+ static int mtk_mac_prepare(struct phylink_config *config, unsigned int mode,
+@@ -591,6 +610,15 @@
+ 					goto init_err;
+ 			}
+ 			break;
++		case PHY_INTERFACE_MODE_USXGMII:
++		case PHY_INTERFACE_MODE_10GBASER:
++		case PHY_INTERFACE_MODE_5GBASER:
++			if (MTK_HAS_CAPS(eth->soc->caps, MTK_USXGMII)) {
++				err = mtk_gmac_usxgmii_path_setup(eth, mac->id);
++				if (err)
++					goto init_err;
++			}
++			break;
+ 		case PHY_INTERFACE_MODE_INTERNAL:
+ 			if (mac->id == MTK_GMAC2_ID &&
+ 			    MTK_HAS_CAPS(eth->soc->caps, MTK_2P5GPHY)) {
+@@ -644,8 +672,6 @@
+ 		val &= ~SYSCFG0_GE_MODE(SYSCFG0_GE_MASK, mac->id);
+ 		val |= SYSCFG0_GE_MODE(ge_mode, mac->id);
+ 		regmap_write(eth->ethsys, ETHSYS_SYSCFG0, val);
+-
+-		mac->interface = state->interface;
+ 	}
+ 
+ 	/* SGMII */
+@@ -662,9 +688,12 @@
+ 
+ 		/* Save the syscfg0 value for mac_finish */
+ 		mac->syscfg0 = val;
+-	} else if (phylink_autoneg_inband(mode)) {
++	} else if (state->interface != PHY_INTERFACE_MODE_USXGMII &&
++		   state->interface != PHY_INTERFACE_MODE_10GBASER &&
++		   state->interface != PHY_INTERFACE_MODE_5GBASER &&
++		   phylink_autoneg_inband(mode)) {
+ 		dev_err(eth->dev,
+-			"In-band mode not supported in non SGMII mode!\n");
++			"In-band mode not supported in non-SerDes modes!\n");
+ 		return;
+ 	}
+ 
+@@ -675,8 +704,22 @@
+ 
+ 		if (mac->id == MTK_GMAC1_ID)
+ 			mtk_setup_bridge_switch(eth);
++	} else if (mtk_is_netsys_v3_or_greater(eth)) {
++		mtk_w32(eth, 0, MTK_GDMA_EG_CTRL(mac->id));
++
++		/* FIXME: In current hardware design, we have to reset FE
++		 * when swtiching XGDM to GDM. Therefore, here trigger an SER
++		 * to let GDM go back to the initial state.
++		 */
++		if ((mtk_interface_mode_is_xgmii(eth, mac->interface) ||
++		     mac->interface == PHY_INTERFACE_MODE_NA) &&
++		    !mtk_check_gmac23_idle(mac) &&
++		    !test_bit(MTK_RESETTING, &eth->state))
++			schedule_work(&eth->pending_work);
+ 	}
+ 
++	mac->interface = state->interface;
++
+ 	return;
+ 
+ err_phy:
+@@ -727,6 +770,9 @@
+ 		mtk_m32(mac->hw,
+ 			MAC_MCR_TX_EN | MAC_MCR_RX_EN | MAC_MCR_FORCE_LINK, 0,
+ 			MTK_MAC_MCR(mac->id));
++		if (mtk_is_netsys_v3_or_greater(mac->hw))
++			mtk_m32(mac->hw, MTK_XGMAC_FORCE_LINK(mac->id), 0,
++				MTK_XGMAC_STS(mac->id));
+ 	} else if (mac->id != MTK_GMAC1_ID) {
+ 		/* XGMAC except for built-in switch */
+ 		mtk_m32(mac->hw, XMAC_MCR_TRX_DISABLE, XMAC_MCR_TRX_DISABLE,
+@@ -746,10 +792,16 @@
+ 		return;
+ 
+ 	val = MTK_QTX_SCH_MIN_RATE_EN |
+-	      /* minimum: 10 Mbps */
+-	      FIELD_PREP(MTK_QTX_SCH_MIN_RATE_MAN, 1) |
+-	      FIELD_PREP(MTK_QTX_SCH_MIN_RATE_EXP, 4) |
+ 	      MTK_QTX_SCH_LEAKY_BUCKET_SIZE;
++	/* minimum: 10 Mbps */
++	if (mtk_is_netsys_v3_or_greater(eth) &&
++	    (eth->soc->caps != MT7988_CAPS)) {
++		val |= FIELD_PREP(MTK_QTX_SCH_MIN_RATE_MAN_V3, 1) |
++		       FIELD_PREP(MTK_QTX_SCH_MIN_RATE_EXP_V3, 4);
++	} else {
++		val |= FIELD_PREP(MTK_QTX_SCH_MIN_RATE_MAN, 1) |
++		       FIELD_PREP(MTK_QTX_SCH_MIN_RATE_EXP, 4);
++	}
+ 	if (mtk_is_netsys_v1(eth))
+ 		val |= MTK_QTX_SCH_LEAKY_BUCKET_EN;
+ 
+@@ -776,6 +828,30 @@
+ 		default:
+ 			break;
+ 		}
++	} else if (mtk_is_netsys_v3_or_greater(eth) &&
++		   (eth->soc->caps != MT7988_CAPS)) {
++		switch (speed) {
++		case SPEED_10:
++			val |= MTK_QTX_SCH_MAX_RATE_EN_V3 |
++			       FIELD_PREP(MTK_QTX_SCH_MAX_RATE_MAN_V3, 1) |
++			       FIELD_PREP(MTK_QTX_SCH_MAX_RATE_EXP_V3, 4) |
++			       FIELD_PREP(MTK_QTX_SCH_MAX_RATE_WEIGHT_V3, 1);
++			break;
++		case SPEED_100:
++			val |= MTK_QTX_SCH_MAX_RATE_EN_V3 |
++			       FIELD_PREP(MTK_QTX_SCH_MAX_RATE_MAN_V3, 1) |
++			       FIELD_PREP(MTK_QTX_SCH_MAX_RATE_EXP_V3, 5) |
++			       FIELD_PREP(MTK_QTX_SCH_MAX_RATE_WEIGHT_V3, 1);
++			break;
++		case SPEED_1000:
++			val |= MTK_QTX_SCH_MAX_RATE_EN_V3 |
++			       FIELD_PREP(MTK_QTX_SCH_MAX_RATE_MAN_V3, 1) |
++			       FIELD_PREP(MTK_QTX_SCH_MAX_RATE_EXP_V3, 6) |
++			       FIELD_PREP(MTK_QTX_SCH_MAX_RATE_WEIGHT_V3, 10);
++			break;
++		default:
++			break;
++		}
+ 	} else {
+ 		switch (speed) {
+ 		case SPEED_10:
+@@ -801,7 +877,8 @@
+ 		}
+ 	}
+ 
+-	ofs = MTK_QTX_OFFSET * idx;
++	mtk_w32(eth, idx / MTK_QTX_PER_PAGE, soc->reg_map->qdma.page);
++	ofs = MTK_QTX_OFFSET * (idx % MTK_QTX_PER_PAGE);
+ 	mtk_w32(eth, val, soc->reg_map->qdma.qtx_sch + ofs);
+ }
+ 
+@@ -856,7 +933,7 @@
+ 		return;
+ 
+ 	/* Eliminate the interference(before link-up) caused by PHY noise */
+-	mtk_m32(mac->hw, XMAC_LOGIC_RST, 0, MTK_XMAC_LOGIC_RST(mac->id));
++	mtk_m32(mac->hw, XMAC_LOGIC_RST, 0, MTK_XMAC_LOGIC_RST(mac->hw, mac->id));
+ 	mdelay(20);
+ 	mtk_m32(mac->hw, XMAC_GLB_CNTCLR, XMAC_GLB_CNTCLR,
+ 		MTK_XMAC_CNT_CTRL(mac->id));
+@@ -945,7 +1022,6 @@
+ 
+ static const struct phylink_mac_ops mtk_phylink_ops = {
+ 	.mac_prepare = mtk_mac_prepare,
+-	.mac_select_pcs = mtk_mac_select_pcs,
+ 	.mac_config = mtk_mac_config,
+ 	.mac_finish = mtk_mac_finish,
+ 	.mac_link_down = mtk_mac_link_down,
+@@ -1327,13 +1403,13 @@
+ 	dma_addr_t dma_addr;
+ 	int i, j, len;
+ 
+-	eth->scratch_ring = mtk_dma_ring_alloc(eth, cnt * soc->tx.desc_size,
++	eth->scratch_ring = mtk_dma_ring_alloc(eth, TX_DESC_OFS(eth, cnt),
+ 					       &eth->phy_scratch_ring, true);
+ 
+ 	if (unlikely(!eth->scratch_ring))
+ 		return -ENOMEM;
+ 
+-	phy_ring_tail = eth->phy_scratch_ring + soc->tx.desc_size * (cnt - 1);
++	phy_ring_tail = eth->phy_scratch_ring + TX_DESC_OFS(eth, cnt - 1);
+ 
+ 	for (j = 0; j < DIV_ROUND_UP(soc->tx.fq_dma_size, MTK_FQ_DMA_LENGTH); j++) {
+ 		len = min_t(int, cnt - j * MTK_FQ_DMA_LENGTH, MTK_FQ_DMA_LENGTH);
+@@ -1352,11 +1428,11 @@
+ 		for (i = 0; i < len; i++) {
+ 			struct mtk_tx_dma_v2 *txd;
+ 
+-			txd = eth->scratch_ring + (j * MTK_FQ_DMA_LENGTH + i) * soc->tx.desc_size;
++			txd = eth->scratch_ring + TX_DESC_OFS(eth, j * MTK_FQ_DMA_LENGTH + i);
+ 			txd->txd1 = dma_addr + i * MTK_QDMA_PAGE_SIZE;
+ 			if (j * MTK_FQ_DMA_LENGTH + i < cnt)
+ 				txd->txd2 = eth->phy_scratch_ring +
+-					    (j * MTK_FQ_DMA_LENGTH + i + 1) * soc->tx.desc_size;
++					    TX_DESC_OFS(eth, j * MTK_FQ_DMA_LENGTH + i + 1);
+ 
+ 			txd->txd3 = TX_DMA_PLEN0(MTK_QDMA_PAGE_SIZE);
+ 			if (MTK_HAS_CAPS(soc->caps, MTK_36BIT_DMA))
+@@ -1386,9 +1462,9 @@
+ }
+ 
+ static struct mtk_tx_buf *mtk_desc_to_tx_buf(struct mtk_tx_ring *ring,
+-					     void *txd, u32 txd_size)
++					     void *txd, u32 txd_shift)
+ {
+-	int idx = (txd - ring->dma) / txd_size;
++	int idx = (txd - ring->dma) >> txd_shift;
+ 
+ 	return &ring->buf[idx];
+ }
+@@ -1399,40 +1475,27 @@
+ 	return ring->dma_pdma - (struct mtk_tx_dma *)ring->dma + dma;
+ }
+ 
+-static int txd_to_idx(struct mtk_tx_ring *ring, void *dma, u32 txd_size)
++static int txd_to_idx(struct mtk_tx_ring *ring, void *dma, u32 txd_shift)
+ {
+-	return (dma - ring->dma) / txd_size;
++	return (dma - ring->dma) >> txd_shift;
+ }
+ 
+ static void mtk_tx_unmap(struct mtk_eth *eth, struct mtk_tx_buf *tx_buf,
+ 			 struct xdp_frame_bulk *bq, bool napi)
+ {
+-	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA)) {
+-		if (tx_buf->flags & MTK_TX_FLAGS_SINGLE0) {
+-			dma_unmap_single(eth->dma_dev,
+-					 dma_unmap_addr(tx_buf, dma_addr0),
+-					 dma_unmap_len(tx_buf, dma_len0),
+-					 DMA_TO_DEVICE);
+-		} else if (tx_buf->flags & MTK_TX_FLAGS_PAGE0) {
+-			dma_unmap_page(eth->dma_dev,
+-				       dma_unmap_addr(tx_buf, dma_addr0),
+-				       dma_unmap_len(tx_buf, dma_len0),
+-				       DMA_TO_DEVICE);
+-		}
+-	} else {
+-		if (dma_unmap_len(tx_buf, dma_len0)) {
+-			dma_unmap_page(eth->dma_dev,
+-				       dma_unmap_addr(tx_buf, dma_addr0),
+-				       dma_unmap_len(tx_buf, dma_len0),
+-				       DMA_TO_DEVICE);
+-		}
++	if (dma_unmap_len(tx_buf, dma_len0)) {
++		dma_unmap_page(eth->dma_dev,
++			       dma_unmap_addr(tx_buf, dma_addr0),
++			       dma_unmap_len(tx_buf, dma_len0),
++			       DMA_TO_DEVICE);
++	}
+ 
+-		if (dma_unmap_len(tx_buf, dma_len1)) {
+-			dma_unmap_page(eth->dma_dev,
+-				       dma_unmap_addr(tx_buf, dma_addr1),
+-				       dma_unmap_len(tx_buf, dma_len1),
+-				       DMA_TO_DEVICE);
+-		}
++	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA) &&
++	    dma_unmap_len(tx_buf, dma_len1)) {
++		dma_unmap_page(eth->dma_dev,
++			       dma_unmap_addr(tx_buf, dma_addr1),
++			       dma_unmap_len(tx_buf, dma_len1),
++			       DMA_TO_DEVICE);
+ 	}
+ 
+ 	if (tx_buf->data && tx_buf->data != (void *)MTK_DMA_DUMMY_DESC) {
+@@ -1454,7 +1517,6 @@
+ 				xdp_return_frame(xdpf);
+ 		}
+ 	}
+-	tx_buf->flags = 0;
+ 	tx_buf->data = NULL;
+ }
+ 
+@@ -1579,121 +1641,251 @@
+ 		mtk_tx_set_dma_desc_v1(dev, txd, info);
+ }
+ 
++struct mtk_tx_map_state {
++    struct mtk_tx_dma *txd, *txd_pdma;
++    struct mtk_tx_buf *tx_buf;
++    int nbuf;
++    int ndesc;
++};
++
++static void
++mtk_tx_map_set_txd(struct mtk_tx_map_state *state, struct mtk_tx_ring *ring,
++		   const struct mtk_soc_data *soc, struct mtk_tx_dma *txd)
++{
++	state->txd = txd;
++	state->txd_pdma = qdma_to_pdma(ring, txd);
++	state->tx_buf = mtk_desc_to_tx_buf(ring, txd, soc->tx.desc_shift);
++	memset(state->tx_buf, 0, sizeof(*state->tx_buf));
++}
++
++static int
++mtk_tx_map_info(struct mtk_eth *eth, struct mtk_tx_ring *ring,
++		struct net_device *dev, struct mtk_tx_map_state *state,
++		struct mtk_tx_dma_desc_info *txd_info)
++{
++	const struct mtk_soc_data *soc = eth->soc;
++	struct mtk_tx_buf *tx_buf = state->tx_buf;
++	struct mtk_tx_dma *txd = state->txd;
++	struct mtk_mac *mac = netdev_priv(dev);
++
++	if (state->nbuf &&
++	    (MTK_HAS_CAPS(soc->caps, MTK_QDMA) || (state->nbuf & 1) == 0)) {
++		txd = mtk_qdma_phys_to_virt(ring, txd->txd2);
++		if (txd == ring->last_free)
++			return -1;
++
++		mtk_tx_map_set_txd(state, ring, soc, txd);
++		state->ndesc++;
++	}
++
++	mtk_tx_set_dma_desc(dev, txd, txd_info);
++	tx_buf = state->tx_buf;
++	tx_buf->data = (void *)MTK_DMA_DUMMY_DESC;
++	tx_buf->mac_id = mac->id;
++
++	setup_tx_buf(eth, tx_buf, state->txd_pdma, txd_info->addr,
++		     txd_info->size, state->nbuf++);
++	return 0;
++}
++
++static void
++mtk_tx_update_ipaddr(struct sk_buff *skb,
++		     struct iphdr *iph, struct tcphdr *th,
++		     __be32 *old_ip, __be32 new_ip)
++{
++	if (*old_ip == new_ip)
++		return;
++
++	inet_proto_csum_replace4(&th->check, skb, *old_ip, new_ip, true);
++	csum_replace4(&iph->check, *old_ip, new_ip);
++	*old_ip = new_ip;
++}
++
++static void
++mtk_tx_update_ip6addr(struct sk_buff *skb, struct ipv6hdr *iph,
++		      struct tcphdr *th, struct in6_addr *old_ip,
++		      const struct in6_addr *new_ip)
++{
++	if (ipv6_addr_equal(old_ip, new_ip))
++		return;
++
++	inet_proto_csum_replace16(&th->check, skb, old_ip->s6_addr32,
++				  new_ip->s6_addr32, true);
++	*old_ip = *new_ip;
++}
++
++static void
++mtk_tx_update_port(struct sk_buff *skb, struct tcphdr *th,
++		   __be16 *old_port, __be16 new_port)
++{
++	if (*old_port == new_port)
++		return;
++
++	inet_proto_csum_replace2(&th->check, skb, *old_port, new_port, false);
++	*old_port = new_port;
++}
++
+ static int mtk_tx_map(struct sk_buff *skb, struct net_device *dev,
+-		      int tx_num, struct mtk_tx_ring *ring, bool gso)
++		      int tx_num, struct mtk_tx_ring *ring, bool gso,
++		      unsigned int header_len)
+ {
+-	struct mtk_tx_dma_desc_info txd_info = {
+-		.size = skb_headlen(skb),
+-		.gso = gso,
+-		.csum = skb->ip_summed == CHECKSUM_PARTIAL,
+-		.vlan = skb_vlan_tag_present(skb),
+-		.qid = skb_get_queue_mapping(skb),
+-		.vlan_tci = skb_vlan_tag_get(skb),
+-		.first = true,
+-		.last = !skb_is_nonlinear(skb),
++	struct mtk_tx_dma_desc_info txd_info;
++	struct mtk_tx_map_state state = {
++		.ndesc = 1,
+ 	};
+ 	struct netdev_queue *txq;
+ 	struct mtk_mac *mac = netdev_priv(dev);
+ 	struct mtk_eth *eth = mac->hw;
+ 	const struct mtk_soc_data *soc = eth->soc;
+-	struct mtk_tx_dma *itxd, *txd;
+-	struct mtk_tx_dma *itxd_pdma, *txd_pdma;
+-	struct mtk_tx_buf *itx_buf, *tx_buf;
+-	int i, n_desc = 1;
++	struct mtk_tx_dma *itxd;
++	struct sk_buff *cur_skb, *next_skb;
+ 	int queue = skb_get_queue_mapping(skb);
+-	int k = 0;
++	int i, frag_size = skb_headlen(skb);
++	bool gso_v4, gso_fraglist;
++	int offset = 0;
+ 
+ 	txq = netdev_get_tx_queue(dev, queue);
+ 	itxd = ring->next_free;
+-	itxd_pdma = qdma_to_pdma(ring, itxd);
+ 	if (itxd == ring->last_free)
+ 		return -ENOMEM;
+ 
+-	itx_buf = mtk_desc_to_tx_buf(ring, itxd, soc->tx.desc_size);
+-	memset(itx_buf, 0, sizeof(*itx_buf));
++	cur_skb = skb;
++	next_skb = skb_shinfo(skb)->frag_list;
++	mtk_tx_map_set_txd(&state, ring, soc, itxd);
++	gso_v4 = skb_shinfo(skb)->gso_type & SKB_GSO_TCPV4;
++	gso_fraglist = skb_shinfo(skb)->gso_type & SKB_GSO_FRAGLIST;
+ 
+-	txd_info.addr = dma_map_single(eth->dma_dev, skb->data, txd_info.size,
+-				       DMA_TO_DEVICE);
+-	if (unlikely(dma_mapping_error(eth->dma_dev, txd_info.addr)))
+-		return -ENOMEM;
++next:
++	txd_info = (struct mtk_tx_dma_desc_info){
++		.gso = gso,
++		.qid = queue,
++		.csum = cur_skb->ip_summed == CHECKSUM_PARTIAL || gso,
++		.vlan = skb_vlan_tag_present(skb),
++		.vlan_tci = skb_vlan_tag_get(skb),
++		.first = true,
++	};
+ 
+-	mtk_tx_set_dma_desc(dev, itxd, &txd_info);
++	if (cur_skb != skb) {
++		struct tcphdr *th, *th2;
+ 
+-	itx_buf->flags |= MTK_TX_FLAGS_SINGLE0;
+-	itx_buf->mac_id = mac->id;
+-	setup_tx_buf(eth, itx_buf, itxd_pdma, txd_info.addr, txd_info.size,
+-		     k++);
++		if (skb_cow_head(cur_skb, header_len))
++			goto err_dma;
+ 
+-	/* TX SG offload */
+-	txd = itxd;
+-	txd_pdma = qdma_to_pdma(ring, txd);
++		memcpy(cur_skb->data - header_len, skb->data,
++		       skb_network_offset(skb));
+ 
+-	for (i = 0; i < skb_shinfo(skb)->nr_frags; i++) {
+-		skb_frag_t *frag = &skb_shinfo(skb)->frags[i];
+-		unsigned int offset = 0;
+-		int frag_size = skb_frag_size(frag);
++		th = tcp_hdr(cur_skb);
++		th2 = tcp_hdr(skb);
++		if (gso_v4) {
++			struct iphdr *iph = ip_hdr(cur_skb);
++			struct iphdr *iph2 = ip_hdr(skb);
++
++			mtk_tx_update_ipaddr(skb, iph, th, &iph->saddr,
++					     iph2->saddr);
++			mtk_tx_update_ipaddr(skb, iph, th, &iph->daddr,
++					     iph2->daddr);
++		} else {
++			struct ipv6hdr *iph = ipv6_hdr(cur_skb);
++			struct ipv6hdr *iph2 = ipv6_hdr(skb);
+ 
+-		while (frag_size) {
+-			bool new_desc = true;
++			mtk_tx_update_ip6addr(skb, iph, th, &iph->saddr,
++					      &iph2->saddr);
++			mtk_tx_update_ip6addr(skb, iph, th, &iph->daddr,
++					      &iph2->daddr);
++		}
++
++		mtk_tx_update_port(skb, th, &th->source, th2->source);
++		mtk_tx_update_port(skb, th, &th->dest, th2->dest);
++
++		offset = -header_len;
++		frag_size += header_len;
++	} else if (next_skb && gso_fraglist) {
++		unsigned int ip_len = skb_pagelen(skb) - skb_network_offset(skb);
++		if (gso_v4) {
++			struct iphdr *iph = ip_hdr(cur_skb);
++			__be16 ip_len_val = cpu_to_be16(ip_len);
+ 
+-			if (MTK_HAS_CAPS(soc->caps, MTK_QDMA) ||
+-			    (i & 0x1)) {
+-				txd = mtk_qdma_phys_to_virt(ring, txd->txd2);
+-				txd_pdma = qdma_to_pdma(ring, txd);
+-				if (txd == ring->last_free)
+-					goto err_dma;
++			csum_replace2(&iph->check, iph->tot_len, ip_len_val);
++			iph->tot_len = ip_len_val;
++		} else {
++			struct ipv6hdr *iph = ipv6_hdr(cur_skb);
++			__be16 ip_len_val = cpu_to_be16(ip_len - sizeof(*iph));
+ 
+-				n_desc++;
+-			} else {
+-				new_desc = false;
+-			}
++			iph->payload_len = ip_len_val;
++		}
++	}
++
++next_frag:
++	while (frag_size) {
++		txd_info.size = min_t(unsigned int, frag_size,
++				      soc->tx.dma_max_len);
++		txd_info.addr = dma_map_single(eth->dma_dev, cur_skb->data + offset,
++					       txd_info.size, DMA_TO_DEVICE);
++		if (unlikely(dma_mapping_error(eth->dma_dev, txd_info.addr)))
++			goto err_dma;
++
++		frag_size -= txd_info.size;
++		offset += txd_info.size;
++		txd_info.last = !frag_size && !skb_shinfo(cur_skb)->nr_frags &&
++				(gso_fraglist || !next_skb);
++		if (mtk_tx_map_info(eth, ring, dev, &state, &txd_info) < 0)
++			goto err_dma;
++	}
++
++	for (i = 0; i < skb_shinfo(cur_skb)->nr_frags; i++) {
++		skb_frag_t *frag = &skb_shinfo(cur_skb)->frags[i];
+ 
+-			memset(&txd_info, 0, sizeof(struct mtk_tx_dma_desc_info));
++		frag_size = skb_frag_size(frag);
++		memset(&txd_info, 0, sizeof(struct mtk_tx_dma_desc_info));
++		txd_info.qid = queue;
++		offset = 0;
++		while (frag_size) {
+ 			txd_info.size = min_t(unsigned int, frag_size,
+ 					      soc->tx.dma_max_len);
+-			txd_info.qid = queue;
+-			txd_info.last = i == skb_shinfo(skb)->nr_frags - 1 &&
+-					!(frag_size - txd_info.size);
+-			txd_info.addr = skb_frag_dma_map(eth->dma_dev, frag,
+-							 offset, txd_info.size,
+-							 DMA_TO_DEVICE);
++			txd_info.addr = skb_frag_dma_map(eth->dma_dev, frag, offset,
++							 txd_info.size, DMA_TO_DEVICE);
+ 			if (unlikely(dma_mapping_error(eth->dma_dev, txd_info.addr)))
+ 				goto err_dma;
+ 
+-			mtk_tx_set_dma_desc(dev, txd, &txd_info);
+-
+-			tx_buf = mtk_desc_to_tx_buf(ring, txd,
+-						    soc->tx.desc_size);
+-			if (new_desc)
+-				memset(tx_buf, 0, sizeof(*tx_buf));
+-			tx_buf->data = (void *)MTK_DMA_DUMMY_DESC;
+-			tx_buf->flags |= MTK_TX_FLAGS_PAGE0;
+-			tx_buf->mac_id = mac->id;
+-
+-			setup_tx_buf(eth, tx_buf, txd_pdma, txd_info.addr,
+-				     txd_info.size, k++);
+-
+ 			frag_size -= txd_info.size;
+ 			offset += txd_info.size;
++			txd_info.last = i == skb_shinfo(cur_skb)->nr_frags - 1 &&
++					!frag_size && (gso_fraglist || !next_skb);
++			if (mtk_tx_map_info(eth, ring, dev, &state, &txd_info) < 0)
++				goto err_dma;
+ 		}
+ 	}
+ 
+-	/* store skb to cleanup */
+-	itx_buf->type = MTK_TYPE_SKB;
+-	itx_buf->data = skb;
++	if (!MTK_HAS_CAPS(soc->caps, MTK_QDMA) &&
++	    (gso_fraglist || !next_skb)) {
++		if (state.nbuf & 0x1) {
++			state.txd_pdma->txd2 |= TX_DMA_LS0;
++			state.nbuf++;
++		} else {
++			state.txd_pdma->txd2 |= TX_DMA_LS1;
++		}
++	}
+ 
+-	if (!MTK_HAS_CAPS(soc->caps, MTK_QDMA)) {
+-		if (k & 0x1)
+-			txd_pdma->txd2 |= TX_DMA_LS0;
+-		else
+-			txd_pdma->txd2 |= TX_DMA_LS1;
++	if (next_skb) {
++		cur_skb = next_skb;
++		next_skb = cur_skb->next;
++		offset = 0;
++		frag_size = skb_headlen(cur_skb);
++		if (!gso_fraglist)
++			goto next_frag;
++
++		goto next;
+ 	}
+ 
++	/* store skb to cleanup */
++	state.tx_buf->type = MTK_TYPE_SKB;
++	state.tx_buf->data = skb;
++
+ 	netdev_tx_sent_queue(txq, skb->len);
+ 	skb_tx_timestamp(skb);
+ 
+-	ring->next_free = mtk_qdma_phys_to_virt(ring, txd->txd2);
+-	atomic_sub(n_desc, &ring->free_count);
++	ring->next_free = mtk_qdma_phys_to_virt(ring, state.txd->txd2);
++	atomic_sub(state.ndesc, &ring->free_count);
+ 
+ 	/* make sure that all changes to the dma ring are flushed before we
+ 	 * continue
+@@ -1702,11 +1894,11 @@
+ 
+ 	if (MTK_HAS_CAPS(soc->caps, MTK_QDMA)) {
+ 		if (netif_xmit_stopped(txq) || !netdev_xmit_more())
+-			mtk_w32(eth, txd->txd2, soc->reg_map->qdma.ctx_ptr);
++			mtk_w32(eth, state.txd->txd2, soc->reg_map->qdma.ctx_ptr);
+ 	} else {
+ 		int next_idx;
+ 
+-		next_idx = NEXT_DESP_IDX(txd_to_idx(ring, txd, soc->tx.desc_size),
++		next_idx = NEXT_DESP_IDX(txd_to_idx(ring, state.txd, soc->tx.desc_shift),
+ 					 ring->dma_size);
+ 		mtk_w32(eth, next_idx, MT7628_TX_CTX_IDX0);
+ 	}
+@@ -1715,18 +1907,20 @@
+ 
+ err_dma:
+ 	do {
+-		tx_buf = mtk_desc_to_tx_buf(ring, itxd, soc->tx.desc_size);
++		struct mtk_tx_dma *itxd_pdma = qdma_to_pdma(ring, itxd);
++		struct mtk_tx_buf *itx_buf;
++
++		itx_buf = mtk_desc_to_tx_buf(ring, itxd, soc->tx.desc_shift);
+ 
+ 		/* unmap dma */
+-		mtk_tx_unmap(eth, tx_buf, NULL, false);
++		mtk_tx_unmap(eth, itx_buf, NULL, false);
+ 
+ 		itxd->txd3 = TX_DMA_LS0 | TX_DMA_OWNER_CPU;
+ 		if (!MTK_HAS_CAPS(soc->caps, MTK_QDMA))
+ 			itxd_pdma->txd2 = TX_DMA_DESP2_DEF;
+ 
+ 		itxd = mtk_qdma_phys_to_virt(ring, itxd->txd2);
+-		itxd_pdma = qdma_to_pdma(ring, itxd);
+-	} while (itxd != txd);
++	} while (itxd != state.txd);
+ 
+ 	return -ENOMEM;
+ }
+@@ -1746,6 +1940,9 @@
+ 		nfrags += skb_shinfo(skb)->nr_frags;
+ 	}
+ 
++	for (skb = skb_shinfo(skb)->frag_list; skb; skb = skb->next)
++		nfrags += mtk_cal_txd_req(eth, skb) + 1;
++
+ 	return nfrags;
+ }
+ 
+@@ -1774,12 +1971,49 @@
+ 	}
+ }
+ 
++static bool mtk_skb_has_small_frag(struct sk_buff *skb)
++{
++	int min_size = 16;
++	int i;
++
++	if (skb_headlen(skb) < min_size)
++		return true;
++
++	for (i = 0; i < skb_shinfo(skb)->nr_frags; i++)
++		if (skb_frag_size(&skb_shinfo(skb)->frags[i]) < min_size)
++			return true;
++
++	for (skb = skb_shinfo(skb)->frag_list; skb; skb = skb->next)
++		if (mtk_skb_has_small_frag(skb))
++			return true;
++
++	return false;
++}
++
++static bool mtk_skb_valid_gso(struct mtk_eth *eth, struct sk_buff *skb,
++			      unsigned int header_len)
++{
++	if (mtk_is_netsys_v1(eth) && mtk_skb_has_small_frag(skb))
++		return false;
++
++	if (!(skb_shinfo(skb)->gso_type & SKB_GSO_FRAGLIST))
++		return true;
++
++	if (skb->encapsulation)
++		return false;
++
++	return skb_pagelen(skb) - header_len == skb_shinfo(skb)->gso_size &&
++	       skb_headlen(skb) > header_len;
++}
++
+ static netdev_tx_t mtk_start_xmit(struct sk_buff *skb, struct net_device *dev)
+ {
+ 	struct mtk_mac *mac = netdev_priv(dev);
+ 	struct mtk_eth *eth = mac->hw;
+ 	struct mtk_tx_ring *ring = &eth->tx_ring;
+ 	struct net_device_stats *stats = &dev->stats;
++	struct sk_buff *segs, *next;
++	unsigned int header_len = 0;
+ 	bool gso = false;
+ 	int tx_num;
+ 
+@@ -1808,23 +2042,46 @@
+ 		return NETDEV_TX_BUSY;
+ 	}
+ 
+-	/* TSO: fill MSS info in tcp checksum field */
+ 	if (skb_is_gso(skb)) {
+-		if (skb_cow_head(skb, 0)) {
+-			netif_warn(eth, tx_err, dev,
+-				   "GSO expand head fail.\n");
+-			goto drop;
++		header_len = skb_tcp_all_headers(skb);
++		if (!mtk_skb_valid_gso(eth, skb, header_len)) {
++			segs = skb_gso_segment(skb, dev->features & ~NETIF_F_ALL_TSO);
++			if (IS_ERR(segs))
++				goto drop;
++
++			if (segs) {
++				consume_skb(skb);
++				skb = segs;
++			}
++			goto send;
+ 		}
+ 
++		if ((skb_shinfo(skb)->gso_type & SKB_GSO_FRAGLIST))
++			goto send;
++
+ 		if (skb_shinfo(skb)->gso_type &
+ 				(SKB_GSO_TCPV4 | SKB_GSO_TCPV6)) {
++			/* TSO: fill MSS info in tcp checksum field */
+ 			gso = true;
++			if (skb_cow_head(skb, 0)) {
++				netif_warn(eth, tx_err, dev,
++					   "GSO expand head fail.\n");
++				goto drop;
++			}
++
+ 			tcp_hdr(skb)->check = htons(skb_shinfo(skb)->gso_size);
+ 		}
+ 	}
+ 
+-	if (mtk_tx_map(skb, dev, tx_num, ring, gso) < 0)
+-		goto drop;
++send:
++	skb_list_walk_safe(skb, skb, next) {
++		if ((mtk_is_netsys_v1(eth) &&
++		     mtk_skb_has_small_frag(skb) && skb_linearize(skb)) ||
++		    mtk_tx_map(skb, dev, tx_num, ring, gso, header_len) < 0) {
++				stats->tx_dropped++;
++				dev_kfree_skb_any(skb);
++		}
++	}
+ 
+ 	if (unlikely(atomic_read(&ring->free_count) <= ring->thresh))
+ 		netif_tx_stop_all_queues(dev);
+@@ -1855,7 +2112,7 @@
+ 
+ 		ring = &eth->rx_ring[i];
+ 		idx = NEXT_DESP_IDX(ring->calc_idx, ring->dma_size);
+-		rxd = ring->dma + idx * eth->soc->rx.desc_size;
++		rxd = ring->dma + RX_DESC_OFS(eth, idx);
+ 		if (rxd->rxd2 & RX_DMA_DONE) {
+ 			ring->calc_idx_update = true;
+ 			return ring;
+@@ -1966,8 +2223,6 @@
+ 						txd_info->size, DMA_TO_DEVICE);
+ 		if (unlikely(dma_mapping_error(eth->dma_dev, txd_info->addr)))
+ 			return -ENOMEM;
+-
+-		tx_buf->flags |= MTK_TX_FLAGS_SINGLE0;
+ 	} else {
+ 		struct page *page = virt_to_head_page(data);
+ 
+@@ -2023,7 +2278,7 @@
+ 	}
+ 	htxd = txd;
+ 
+-	tx_buf = mtk_desc_to_tx_buf(ring, txd, soc->tx.desc_size);
++	tx_buf = mtk_desc_to_tx_buf(ring, txd, soc->tx.desc_shift);
+ 	memset(tx_buf, 0, sizeof(*tx_buf));
+ 	htx_buf = tx_buf;
+ 
+@@ -2042,7 +2297,7 @@
+ 				goto unmap;
+ 
+ 			tx_buf = mtk_desc_to_tx_buf(ring, txd,
+-						    soc->tx.desc_size);
++						    soc->tx.desc_shift);
+ 			memset(tx_buf, 0, sizeof(*tx_buf));
+ 			n_desc++;
+ 		}
+@@ -2080,7 +2335,7 @@
+ 	} else {
+ 		int idx;
+ 
+-		idx = txd_to_idx(ring, txd, soc->tx.desc_size);
++		idx = txd_to_idx(ring, txd, soc->tx.desc_shift);
+ 		mtk_w32(eth, NEXT_DESP_IDX(idx, ring->dma_size),
+ 			MT7628_TX_CTX_IDX0);
+ 	}
+@@ -2091,7 +2346,7 @@
+ 
+ unmap:
+ 	while (htxd != txd) {
+-		tx_buf = mtk_desc_to_tx_buf(ring, htxd, soc->tx.desc_size);
++		tx_buf = mtk_desc_to_tx_buf(ring, htxd, soc->tx.desc_shift);
+ 		mtk_tx_unmap(eth, tx_buf, NULL, false);
+ 
+ 		htxd->txd3 = TX_DMA_LS0 | TX_DMA_OWNER_CPU;
+@@ -2223,7 +2478,7 @@
+ 			goto rx_done;
+ 
+ 		idx = NEXT_DESP_IDX(ring->calc_idx, ring->dma_size);
+-		rxd = ring->dma + idx * eth->soc->rx.desc_size;
++		rxd = ring->dma + RX_DESC_OFS(eth, idx);
+ 		data = ring->data[idx];
+ 
+ 		if (!mtk_rx_get_desc(eth, &trxd, rxd))
+@@ -2291,7 +2546,7 @@
+ 			if (ret != XDP_PASS)
+ 				goto skip_rx;
+ 
+-			skb = build_skb(data, PAGE_SIZE);
++			skb = napi_build_skb(data, PAGE_SIZE);
+ 			if (unlikely(!skb)) {
+ 				page_pool_put_full_page(ring->page_pool,
+ 							page, true);
+@@ -2332,7 +2587,7 @@
+ 			dma_unmap_single(eth->dma_dev, ((u64)trxd.rxd1 | addr64),
+ 					 ring->buf_size, DMA_FROM_DEVICE);
+ 
+-			skb = build_skb(data, ring->frag_size);
++			skb = napi_build_skb(data, ring->frag_size);
+ 			if (unlikely(!skb)) {
+ 				netdev->stats.rx_dropped++;
+ 				skb_free_frag(data);
+@@ -2490,7 +2745,7 @@
+ 			break;
+ 
+ 		tx_buf = mtk_desc_to_tx_buf(ring, desc,
+-					    eth->soc->tx.desc_size);
++					    eth->soc->tx.desc_shift);
+ 		if (!tx_buf->data)
+ 			break;
+ 
+@@ -2541,7 +2796,7 @@
+ 		}
+ 		mtk_tx_unmap(eth, tx_buf, &bq, true);
+ 
+-		desc = ring->dma + cpu * eth->soc->tx.desc_size;
++		desc = ring->dma + TX_DESC_OFS(eth, cpu);
+ 		ring->last_free = desc;
+ 		atomic_inc(&ring->free_count);
+ 
+@@ -2659,7 +2914,7 @@
+ {
+ 	const struct mtk_soc_data *soc = eth->soc;
+ 	struct mtk_tx_ring *ring = &eth->tx_ring;
+-	int i, sz = soc->tx.desc_size;
++	int i, sz = TX_DESC_OFS(eth, 1);
+ 	struct mtk_tx_dma_v2 *txd;
+ 	int ring_size;
+ 	u32 ofs, val;
+@@ -2699,7 +2954,7 @@
+ 	 * descriptors in ring->dma_pdma.
+ 	 */
+ 	if (!MTK_HAS_CAPS(soc->caps, MTK_QDMA)) {
+-		ring->dma_pdma = dma_alloc_coherent(eth->dma_dev, ring_size * sz,
++		ring->dma_pdma = dma_alloc_coherent(eth->dma_dev, TX_DESC_OFS(eth, ring_size),
+ 						    &ring->phys_pdma, GFP_KERNEL);
+ 		if (!ring->dma_pdma)
+ 			goto no_tx_mem;
+@@ -2714,7 +2969,7 @@
+ 	atomic_set(&ring->free_count, ring_size - 2);
+ 	ring->next_free = ring->dma;
+ 	ring->last_free = (void *)txd;
+-	ring->last_free_ptr = (u32)(ring->phys + ((ring_size - 1) * sz));
++	ring->last_free_ptr = (u32)(ring->phys + TX_DESC_OFS(eth, ring_size - 1));
+ 	ring->thresh = MAX_SKB_FRAGS;
+ 
+ 	/* make sure that all changes to the dma ring are flushed before we
+@@ -2726,23 +2981,32 @@
+ 		mtk_w32(eth, ring->phys, soc->reg_map->qdma.ctx_ptr);
+ 		mtk_w32(eth, ring->phys, soc->reg_map->qdma.dtx_ptr);
+ 		mtk_w32(eth,
+-			ring->phys + ((ring_size - 1) * sz),
++			ring->phys + TX_DESC_OFS(eth, ring_size - 1),
+ 			soc->reg_map->qdma.crx_ptr);
+ 		mtk_w32(eth, ring->last_free_ptr, soc->reg_map->qdma.drx_ptr);
+ 
+-		for (i = 0, ofs = 0; i < MTK_QDMA_NUM_QUEUES; i++) {
++		for (i = 0; i < soc->num_tx_queues; i++) {
++			mtk_w32(eth, i / MTK_QTX_PER_PAGE,
++				soc->reg_map->qdma.page);
++			ofs = MTK_QTX_OFFSET * (i % MTK_QTX_PER_PAGE);
++
+ 			val = (QDMA_RES_THRES << 8) | QDMA_RES_THRES;
+ 			mtk_w32(eth, val, soc->reg_map->qdma.qtx_cfg + ofs);
+ 
+ 			val = MTK_QTX_SCH_MIN_RATE_EN |
+-			      /* minimum: 10 Mbps */
+-			      FIELD_PREP(MTK_QTX_SCH_MIN_RATE_MAN, 1) |
+-			      FIELD_PREP(MTK_QTX_SCH_MIN_RATE_EXP, 4) |
+ 			      MTK_QTX_SCH_LEAKY_BUCKET_SIZE;
++			/* minimum: 10 Mbps */
++			if (mtk_is_netsys_v3_or_greater(eth) &&
++			    (eth->soc->caps != MT7988_CAPS)) {
++				val |= FIELD_PREP(MTK_QTX_SCH_MIN_RATE_MAN_V3, 1) |
++				       FIELD_PREP(MTK_QTX_SCH_MIN_RATE_EXP_V3, 4);
++			} else {
++				val |= FIELD_PREP(MTK_QTX_SCH_MIN_RATE_MAN, 1) |
++				       FIELD_PREP(MTK_QTX_SCH_MIN_RATE_EXP, 4);
++			}
+ 			if (mtk_is_netsys_v1(eth))
+ 				val |= MTK_QTX_SCH_LEAKY_BUCKET_EN;
+ 			mtk_w32(eth, val, soc->reg_map->qdma.qtx_sch + ofs);
+-			ofs += MTK_QTX_OFFSET;
+ 		}
+ 		val = MTK_QDMA_TX_SCH_MAX_WFQ | (MTK_QDMA_TX_SCH_MAX_WFQ << 16);
+ 		mtk_w32(eth, val, soc->reg_map->qdma.tx_sch_rate);
+@@ -2763,7 +3027,6 @@
+ 
+ static void mtk_tx_clean(struct mtk_eth *eth)
+ {
+-	const struct mtk_soc_data *soc = eth->soc;
+ 	struct mtk_tx_ring *ring = &eth->tx_ring;
+ 	int i;
+ 
+@@ -2775,14 +3038,14 @@
+ 	}
+ 
+ 	if (ring->dma) {
+-		mtk_dma_ring_free(eth, ring->dma_size * soc->tx.desc_size,
++		mtk_dma_ring_free(eth, TX_DESC_OFS(eth, ring->dma_size),
+ 				  ring->dma, ring->phys, true);
+ 		ring->dma = NULL;
+ 	}
+ 
+ 	if (ring->dma_pdma) {
+ 		dma_free_coherent(eth->dma_dev,
+-				  ring->dma_size * soc->tx.desc_size,
++				  TX_DESC_OFS(eth, ring->dma_size),
+ 				  ring->dma_pdma, ring->phys_pdma);
+ 		ring->dma_pdma = NULL;
+ 	}
+@@ -2831,7 +3094,7 @@
+ 	}
+ 
+ 	ring->dma = mtk_dma_ring_alloc(eth,
+-				       rx_dma_size * eth->soc->rx.desc_size,
++				       RX_DESC_OFS(eth, rx_dma_size),
+ 				       &ring->phys,
+ 				       rx_flag == MTK_RX_FLAGS_NORMAL);
+ 	if (!ring->dma)
+@@ -2842,7 +3105,7 @@
+ 		dma_addr_t dma_addr;
+ 		void *data;
+ 
+-		rxd = ring->dma + i * eth->soc->rx.desc_size;
++		rxd = ring->dma + RX_DESC_OFS(eth, i);
+ 		if (ring->page_pool) {
+ 			data = mtk_page_pool_get_buff(ring->page_pool,
+ 						      &dma_addr, GFP_KERNEL);
+@@ -2933,7 +3196,7 @@
+ 			if (!ring->data[i])
+ 				continue;
+ 
+-			rxd = ring->dma + i * eth->soc->rx.desc_size;
++			rxd = ring->dma + RX_DESC_OFS(eth, i);
+ 			if (!rxd->rxd1)
+ 				continue;
+ 
+@@ -2949,7 +3212,7 @@
+ 	}
+ 
+ 	if (ring->dma) {
+-		mtk_dma_ring_free(eth, ring->dma_size * eth->soc->rx.desc_size,
++		mtk_dma_ring_free(eth, RX_DESC_OFS(eth, ring->dma_size),
+ 				  ring->dma, ring->phys, in_sram);
+ 		ring->dma = NULL;
+ 	}
+@@ -3308,7 +3571,7 @@
+ 	int i, j, txqs = 1;
+ 
+ 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA))
+-		txqs = MTK_QDMA_NUM_QUEUES;
++		txqs = soc->num_tx_queues;
+ 
+ 	for (i = 0; i < MTK_MAX_DEVS; i++) {
+ 		if (!eth->netdev[i])
+@@ -3319,7 +3582,7 @@
+ 	}
+ 
+ 	if (eth->scratch_ring) {
+-		mtk_dma_ring_free(eth, soc->tx.fq_dma_size * soc->tx.desc_size,
++		mtk_dma_ring_free(eth, TX_DESC_OFS(eth, soc->tx.fq_dma_size),
+ 				  eth->scratch_ring, eth->phy_scratch_ring,
+ 				  true);
+ 		eth->scratch_ring = NULL;
+@@ -3492,12 +3755,14 @@
+ 		       MTK_TX_BT_32DWORDS | MTK_NDP_CO_PRO |
+ 		       MTK_RX_2B_OFFSET | MTK_TX_WB_DDONE;
+ 
+-		if (mtk_is_netsys_v2_or_greater(eth))
++		if (mtk_is_netsys_v2_or_greater(eth)) {
++			val &= ~MTK_RESV_BUF_MASK;
+ 			val |= MTK_MUTLI_CNT | MTK_RESV_BUF |
+ 			       MTK_WCOMP_EN | MTK_DMAD_WR_WDONE |
+ 			       MTK_CHK_DDONE_EN;
+-		else
++		} else {
+ 			val |= MTK_RX_BT_32DWORDS;
++		}
+ 		mtk_w32(eth, val, reg_map->qdma.glo_cfg);
+ 
+ 		mtk_w32(eth,
+@@ -3547,6 +3812,48 @@
+ #endif
+ }
+ 
++/*
++ * Recompute the per-conduit DSA user-port queue map.  Each conduit's mac
++ * gets a queue base (queues 0..MTK_MAX_DEVS-1 are reserved for non-DSA
++ * egress via GDM{1,2,3}), followed by a contiguous rank for every user
++ * port of the DSA switch attached to that conduit.  dsa_port_rank[]
++ * translates dp->index (which may be non-contiguous and may collide
++ * across switches) into that rank.
++ *
++ * Call this on DSA topology changes.  Idempotent.
++ */
++static void mtk_update_dsa_queue_map(struct mtk_eth *eth)
++{
++	struct net_device *conduit;
++	struct dsa_switch *ds;
++	struct mtk_mac *mac;
++	struct dsa_port *dp;
++	u8 base = MTK_MAX_DEVS;
++	u8 rank;
++	int i;
++
++	for (i = 0; i < MTK_MAX_DEVS; i++) {
++		conduit = eth->netdev[i];
++		if (!conduit)
++			continue;
++
++		mac = netdev_priv(conduit);
++		mac->dsa_queue_base = base;
++
++		if (!netdev_uses_dsa(conduit))
++			continue;
++
++		ds = conduit->dsa_ptr->ds;
++		rank = 0;
++		dsa_switch_for_each_user_port(dp, ds) {
++			if (dp->index < MTK_DSA_USER_PORT_MAX)
++				mac->dsa_port_rank[dp->index] = rank;
++			rank++;
++		}
++		base += rank;
++	}
++}
++
+ static int mtk_device_event(struct notifier_block *n, unsigned long event, void *ptr)
+ {
+ 	struct mtk_mac *mac = container_of(n, struct mtk_mac, device_notifier);
+@@ -3556,6 +3863,7 @@
+ 	struct net_device *ldev;
+ 	struct list_head *iter;
+ 	struct dsa_port *dp;
++	unsigned int queue;
+ 
+ 	if (event != NETDEV_CHANGE)
+ 		return NOTIFY_DONE;
+@@ -3571,6 +3879,8 @@
+ 	if (!dsa_user_dev_check(dev))
+ 		return NOTIFY_DONE;
+ 
++	mtk_update_dsa_queue_map(eth);
++
+ 	if (__ethtool_get_link_ksettings(dev, &s))
+ 		return NOTIFY_DONE;
+ 
+@@ -3578,13 +3888,17 @@
+ 		return NOTIFY_DONE;
+ 
+ 	dp = dsa_port_from_netdev(dev);
+-	if (dp->index >= MTK_QDMA_NUM_QUEUES)
++	if (dp->index >= MTK_DSA_USER_PORT_MAX)
++		return NOTIFY_DONE;
++
++	queue = mac->dsa_queue_base + mac->dsa_port_rank[dp->index];
++	if (queue >= eth->soc->num_tx_queues)
+ 		return NOTIFY_DONE;
+ 
+ 	if (mac->speed > 0 && mac->speed <= s.base.speed)
+ 		s.base.speed = 0;
+ 
+-	mtk_set_queue_speed(eth, dp->index + 3, s.base.speed);
++	mtk_set_queue_speed(eth, queue, s.base.speed);
+ 
+ 	return NOTIFY_DONE;
+ }
+@@ -3940,6 +4254,56 @@
+ 		mtk_w32(mac->hw, mcr_new, MTK_MAC_MCR(mac->id));
+ }
+ 
++static void mtk_hw_dump_reg(struct mtk_eth *eth, char *name, u32 offset, u32 range)
++{
++	u32 cur = offset;
++
++	pr_info("\n==================== %s ====================\n", name);
++	while (cur < offset + range) {
++		pr_info("0x%08x: %08x %08x %08x %08x\n",
++			cur, mtk_r32(eth, cur), mtk_r32(eth, cur + 0x4),
++			mtk_r32(eth, cur + 0x8), mtk_r32(eth, cur + 0xc));
++		cur += 0x10;
++	}
++}
++
++static void mtk_hw_dump(struct mtk_eth *eth)
++{
++	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
++	u32 id;
++
++	mtk_hw_dump_reg(eth, "FE", 0x0, 0x600);
++	mtk_hw_dump_reg(eth, "FE", 0x1400, 0x300);
++	mtk_hw_dump_reg(eth, "ADMA", reg_map->pdma.rx_ptr, 0x300);
++	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA)) {
++		for (id = 0; id < eth->soc->num_tx_queues / MTK_QTX_PER_PAGE; id++) {
++			mtk_w32(eth, id, reg_map->qdma.page);
++			pr_info("\nQDMA PAGE:%x ", mtk_r32(eth, reg_map->qdma.page));
++			mtk_hw_dump_reg(eth, "QDMA", reg_map->qdma.qtx_cfg, 0x100);
++			mtk_w32(eth, 0, reg_map->qdma.page);
++		}
++		mtk_hw_dump_reg(eth, "QDMA", reg_map->qdma.rx_ptr, 0x300);
++	}
++	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628)) {
++		mtk_hw_dump_reg(eth, "WDMA0", reg_map->wdma_base[0], 0x400);
++		mtk_hw_dump_reg(eth, "WDMA1", reg_map->wdma_base[1], 0x400);
++		if (mtk_is_netsys_v3_or_greater(eth))
++			mtk_hw_dump_reg(eth, "WDMA2", reg_map->wdma_base[2], 0x400);
++	}
++	mtk_hw_dump_reg(eth, "PPE0", reg_map->ppe_base + 0x200, 0x200);
++	if (!mtk_is_netsys_v1(eth))
++		mtk_hw_dump_reg(eth, "PPE1", reg_map->ppe_base + 0x600, 0x200);
++	if (mtk_is_netsys_v3_or_greater(eth))
++		mtk_hw_dump_reg(eth, "PPE2", reg_map->ppe_base + 0xE00, 0x200);
++	mtk_hw_dump_reg(eth, "GMAC", 0x10000, 0x300);
++	if (mtk_is_netsys_v3_or_greater(eth))
++		mtk_hw_dump_reg(eth, "GMAC", 0x10300, 0x100);
++	if (mtk_is_netsys_v3_or_greater(eth)) {
++		mtk_hw_dump_reg(eth, "XGMAC0", 0x12000, 0x300);
++		mtk_hw_dump_reg(eth, "XGMAC1", 0x13000, 0x300);
++	}
++}
++
+ static void mtk_hw_reset(struct mtk_eth *eth)
+ {
+ 	u32 val;
+@@ -4243,27 +4607,40 @@
+ 		mtk_w32(eth, PSE_DUMMY_WORK_GDM(1) | PSE_DUMMY_WORK_GDM(2) |
+ 			PSE_DUMMY_WORK_GDM(3) | DUMMY_PAGE_THR, PSE_DUMY_REQ);
+ 
+-		/* PSE free buffer drop threshold */
+-		mtk_w32(eth, 0x00600009, PSE_IQ_REV(8));
+-
+-		/* PSE should not drop port8, port9 and port13 packets from
+-		 * WDMA Tx
+-		 */
+-		mtk_w32(eth, 0x00002300, PSE_DROP_CFG);
+-
+-		/* PSE should drop packets to port8, port9 and port13 on WDMA Rx
+-		 * ring full
+-		 */
+-		mtk_w32(eth, 0x00002300, PSE_PPE_DROP(0));
+-		mtk_w32(eth, 0x00002300, PSE_PPE_DROP(1));
+-		mtk_w32(eth, 0x00002300, PSE_PPE_DROP(2));
+-
+-		/* GDM and CDM Threshold */
+-		mtk_w32(eth, 0x08000707, MTK_CDMW0_THRES);
+-		mtk_w32(eth, 0x00000077, MTK_CDMW1_THRES);
+-
+-		/* Disable GDM1 RX CRC stripping */
+-		mtk_m32(eth, MTK_GDMA_STRP_CRC, 0, MTK_GDMA_FWD_CFG(0));
++		if (eth->soc->caps == MT7988_CAPS) {
++			/* PSE free buffer drop threshold */
++			mtk_w32(eth, 0x00600009, PSE_IQ_REV(8));
++
++			/* PSE should not drop port8, port9 and port13 packets
++			 * from WDMA Tx
++			 */
++			mtk_w32(eth, 0x00002300, PSE_DROP_CFG);
++
++			/* PSE should drop packets to port8, port9 and port13
++			 * on WDMA Rx ring full
++			 */
++			mtk_w32(eth, 0x00002300, PSE_PPE_DROP(0));
++			mtk_w32(eth, 0x00002300, PSE_PPE_DROP(1));
++			mtk_w32(eth, 0x00002300, PSE_PPE_DROP(2));
++
++			/* GDM and CDM Threshold */
++			mtk_w32(eth, 0x08000707, MTK_CDMW0_THRES);
++			mtk_w32(eth, 0x00000077, MTK_CDMW1_THRES);
++		} else if (eth->soc->caps == MT7987_CAPS) {
++			/* PSE should not drop port8 packets from WDMA Tx */
++			mtk_w32(eth, 0x00000100, PSE_DROP_CFG);
++
++			/* PSE should drop packets to port8 on WDMA Rx ring
++			 * full
++			 */
++			mtk_w32(eth, 0x00000100, PSE_PPE_DROP(0));
++			mtk_w32(eth, 0x00000100, PSE_PPE_DROP(1));
++		}
++
++		if (MTK_HAS_CAPS(eth->soc->caps, MTK_ESW)) {
++			/* Disable GDM1 RX CRC stripping */
++			mtk_m32(eth, MTK_GDMA_STRP_CRC, 0, MTK_GDMA_FWD_CFG(0));
++		}
+ 
+ 		/* PSE GDM3 MIB counter has incorrect hw default values,
+ 		 * so the driver ought to read clear the values beforehand
+@@ -4424,6 +4801,8 @@
+ 	rtnl_lock();
+ 	set_bit(MTK_RESETTING, &eth->state);
+ 
++	mtk_hw_dump(eth);
++
+ 	mtk_prepare_for_reset(eth);
+ 	mtk_wed_fe_reset();
+ 	/* Run again reset preliminary configuration in order to avoid any
+@@ -4634,6 +5013,7 @@
+ 
+ static void mtk_ethtool_pp_stats(struct mtk_eth *eth, u64 *data)
+ {
++#ifdef CONFIG_PAGE_POOL_STATS
+ 	struct page_pool_stats stats = {};
+ 	int i;
+ 
+@@ -4646,6 +5026,7 @@
+ 		page_pool_get_stats(ring->page_pool, &stats);
+ 	}
+ 	page_pool_ethtool_stats_get(data, &stats);
++#endif
+ }
+ 
+ static void mtk_get_ethtool_stats(struct net_device *dev,
+@@ -4768,12 +5149,17 @@
+ 			    struct net_device *sb_dev)
+ {
+ 	struct mtk_mac *mac = netdev_priv(dev);
++	unsigned int dp_idx;
+ 	unsigned int queue = 0;
+ 
+-	if (netdev_uses_dsa(dev))
+-		queue = skb_get_queue_mapping(skb) + 3;
+-	else
++	if (netdev_uses_dsa(dev)) {
++		dp_idx = skb_get_queue_mapping(skb);
++		if (dp_idx < MTK_DSA_USER_PORT_MAX)
++			queue = mac->dsa_queue_base +
++				mac->dsa_port_rank[dp_idx];
++	} else {
+ 		queue = mac->id;
++	}
+ 
+ 	if (queue >= dev->num_tx_queues)
+ 		queue = 0;
+@@ -4822,6 +5208,31 @@
+ 	.ndo_select_queue	= mtk_select_queue,
+ };
+ 
++static int mtk_fill_available_pcs(struct phylink_config *config,
++				  struct phylink_pcs **available_pcs,
++				  unsigned int num_available_pcs)
++{
++	struct mtk_mac *mac = container_of(config, struct mtk_mac,
++					   phylink_config);
++	struct mtk_eth *eth = mac->hw;
++	unsigned int sid;
++
++	if (mtk_is_netsys_v3_or_greater(eth)) {
++		return fwnode_phylink_pcs_parse(of_fwnode_handle(mac->of_node),
++						available_pcs,
++						&num_available_pcs);
++	} else {
++		if (MTK_HAS_CAPS(eth->soc->caps, MTK_SHARED_SGMII))
++			sid = 0;
++		else
++			sid = mac->id;
++
++		available_pcs[0] = eth->sgmii_pcs[sid];
++	}
++
++	return 0;
++}
++
+ static int mtk_add_mac(struct mtk_eth *eth, struct device_node *np)
+ {
+ 	const struct phylink_mac_ops *mac_ops = &mtk_phylink_ops;
+@@ -4829,7 +5240,7 @@
+ 	phy_interface_t phy_mode;
+ 	struct phylink *phylink;
+ 	struct mtk_mac *mac;
+-	int id, err, i;
++	int id, err, count, i;
+ 	int txqs = 1;
+ 	u32 val;
+ 
+@@ -4850,7 +5261,7 @@
+ 	}
+ 
+ 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA))
+-		txqs = MTK_QDMA_NUM_QUEUES;
++		txqs = eth->soc->num_tx_queues;
+ 
+ 	eth->netdev[id] = alloc_etherdev_mqs(sizeof(*mac), txqs, 1);
+ 	if (!eth->netdev[id]) {
+@@ -4863,16 +5274,15 @@
+ 	mac->hw = eth;
+ 	mac->of_node = np;
+ 
+-	err = of_get_ethdev_address(mac->of_node, eth->netdev[id]);
+-	if (err == -EPROBE_DEFER)
+-		return err;
+-
+-	if (err) {
+-		/* If the mac address is invalid, use random mac address */
+-		eth_hw_addr_random(eth->netdev[id]);
+-		dev_err(eth->dev, "generated random MAC address %pM\n",
+-			eth->netdev[id]->dev_addr);
+-	}
++	/*
++	 * Initialize the DSA user-port queue map to an identity mapping
++	 * starting at MTK_MAX_DEVS, so that a mac without any DSA switch
++	 * attached keeps the historic "queue = dp->index + 3" layout.
++	 * mtk_update_dsa_queue_map() rewrites this once DSA state is up.
++	 */
++	mac->dsa_queue_base = MTK_MAX_DEVS;
++	for (i = 0; i < MTK_DSA_USER_PORT_MAX; i++)
++		mac->dsa_port_rank[i] = i;
+ 
+ 	memset(mac->hwlro_ip, 0, sizeof(mac->hwlro_ip));
+ 	mac->hwlro_ip_cnt = 0;
+@@ -4911,6 +5321,8 @@
+ 	/* LPI above 1 Gbps is not supported */
+ 	mac->phylink_config.lpi_capabilities = MAC_100FD | MAC_1000FD;
+ 	mac->phylink_config.lpi_timer_default = 1000;
++	mac->phylink_config.num_available_pcs = 0;
++	mac->phylink_config.fill_available_pcs = mtk_fill_available_pcs;
+ 
+ 	/* MT7623 gmac0 is now missing its speed-specific PLL configuration
+ 	 * in its .mac_config method (since state->speed is not valid there.
+@@ -4941,13 +5353,53 @@
+ 
+ 	if (MTK_HAS_CAPS(mac->hw->soc->caps, MTK_SGMII)) {
+ 		__set_bit(PHY_INTERFACE_MODE_SGMII,
+-			  mac->phylink_config.supported_interfaces);
++			  mac->phylink_config.pcs_interfaces);
+ 		__set_bit(PHY_INTERFACE_MODE_1000BASEX,
+-			  mac->phylink_config.supported_interfaces);
++			  mac->phylink_config.pcs_interfaces);
+ 		__set_bit(PHY_INTERFACE_MODE_2500BASEX,
+-			  mac->phylink_config.supported_interfaces);
++			  mac->phylink_config.pcs_interfaces);
++
++		if (mtk_is_netsys_v3_or_greater(mac->hw)) {
++			__set_bit(PHY_INTERFACE_MODE_5GBASER,
++				mac->phylink_config.pcs_interfaces);
++			__set_bit(PHY_INTERFACE_MODE_10GBASER,
++				mac->phylink_config.pcs_interfaces);
++			__set_bit(PHY_INTERFACE_MODE_USXGMII,
++				mac->phylink_config.pcs_interfaces);
++
++			err = fwnode_phylink_pcs_parse(of_fwnode_handle(np), NULL, &count);
++			if (err == -ENODEV) {
++				err = 0;
++				goto no_pcs;
++			}
++
++			if (count > 2)
++				err = -ENOMEM;
++
++			if (err)
++				goto free_netdev;
++
++			mac->phylink_config.num_available_pcs = count;
++		} else {
++			if (MTK_HAS_CAPS(eth->soc->caps, MTK_SHARED_SGMII)) {
++				/* single LynxI PCS used by either GMAC */
++				if (!test_bit(phy_mode, eth->sgmii_pcs[0]->supported_interfaces))
++					goto no_pcs;
++				if (eth->shared_sgmii_used) {
++					err = -EBUSY;
++					goto free_netdev;
++				}
++				eth->shared_sgmii_used = true;
++			}
++			mac->phylink_config.num_available_pcs = 1;
++		}
++
++		phy_interface_or(mac->phylink_config.supported_interfaces,
++				 mac->phylink_config.supported_interfaces,
++				 mac->phylink_config.pcs_interfaces);
+ 	}
+ 
++no_pcs:
+ 	if (mtk_is_netsys_v3_or_greater(mac->hw) &&
+ 	    MTK_HAS_CAPS(mac->hw->soc->caps, MTK_ESW) &&
+ 	    id == MTK_GMAC1_ID) {
+@@ -4957,6 +5409,14 @@
+ 		phy_interface_zero(mac->phylink_config.supported_interfaces);
+ 		__set_bit(PHY_INTERFACE_MODE_INTERNAL,
+ 			  mac->phylink_config.supported_interfaces);
++	} else if (MTK_HAS_CAPS(mac->hw->soc->caps, MTK_USXGMII)) {
++		mac->phylink_config.mac_capabilities |= MAC_5000FD | MAC_10000FD;
++		__set_bit(PHY_INTERFACE_MODE_5GBASER,
++			  mac->phylink_config.supported_interfaces);
++		__set_bit(PHY_INTERFACE_MODE_10GBASER,
++			  mac->phylink_config.supported_interfaces);
++		__set_bit(PHY_INTERFACE_MODE_USXGMII,
++			  mac->phylink_config.supported_interfaces);
+ 	}
+ 
+ 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628))
+@@ -5006,6 +5466,16 @@
+ 	eth->netdev[id]->irq = eth->irq[MTK_FE_IRQ_SHARED];
+ 	eth->netdev[id]->dev.of_node = np;
+ 
++	phylink = phylink_create(&mac->phylink_config,
++				 of_fwnode_handle(mac->of_node),
++				 phy_mode, &mtk_phylink_ops);
++	if (IS_ERR(phylink)) {
++		err = PTR_ERR(phylink);
++		goto free_netdev;
++	}
++
++	mac->phylink = phylink;
++
+ 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628))
+ 		eth->netdev[id]->max_mtu = MTK_MAX_RX_LENGTH - MTK_RX_ETH_HLEN;
+ 	else
+@@ -5029,6 +5499,26 @@
+ 	return err;
+ }
+ 
++static int mtk_mac_assign_address(struct mtk_eth *eth, int i, bool test_defer_only)
++{
++	int err = of_get_ethdev_address(eth->mac[i]->of_node, eth->netdev[i]);
++
++	if (err == -EPROBE_DEFER)
++		return err;
++
++	if (test_defer_only)
++		return 0;
++
++	if (err) {
++		/* If the mac address is invalid, use random mac address */
++		eth_hw_addr_random(eth->netdev[i]);
++		dev_err(eth->dev, "generated random MAC address %pM\n",
++			eth->netdev[i]);
++	}
++
++	return 0;
++}
++
+ void mtk_eth_set_dma_device(struct mtk_eth *eth, struct device *dma_dev)
+ {
+ 	struct net_device *dev, *tmp;
+@@ -5062,7 +5552,6 @@
+ {
+ 	struct device_node *np;
+ 	struct regmap *regmap;
+-	u32 flags;
+ 	int i;
+ 
+ 	for (i = 0; i < MTK_MAX_DEVS; i++) {
+@@ -5071,18 +5560,16 @@
+ 			break;
+ 
+ 		regmap = syscon_node_to_regmap(np);
+-		flags = 0;
+-		if (of_property_read_bool(np, "mediatek,pnswap"))
+-			flags |= MTK_SGMII_FLAG_PN_SWAP;
+-
+-		of_node_put(np);
+-
+-		if (IS_ERR(regmap))
++		if (IS_ERR(regmap)) {
++			of_node_put(np);
+ 			return PTR_ERR(regmap);
++		}
+ 
+-		eth->sgmii_pcs[i] = mtk_pcs_lynxi_create(eth->dev, regmap,
+-							 eth->soc->ana_rgc3,
+-							 flags);
++		eth->sgmii_pcs[i] = mtk_pcs_lynxi_create(eth->dev,
++							 of_fwnode_handle(np),
++							 regmap,
++							 eth->soc->ana_rgc3);
++		of_node_put(np);
+ 	}
+ 
+ 	return 0;
+@@ -5182,7 +5669,8 @@
+ 			regmap_write(cci, 0, 3);
+ 	}
+ 
+-	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SGMII)) {
++	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SGMII) &&
++	    !mtk_is_netsys_v3_or_greater(eth)) {
+ 		err = mtk_sgmii_init(eth);
+ 
+ 		if (err)
+@@ -5291,6 +5779,28 @@
+ 		}
+ 	}
+ 
++	/* check if all MAC address providers are available and return
++	 * -EPROBE_DEFER in case at least one of them is not ready
++	 */
++	for (i = 0; i < MTK_MAX_DEVS; i++) {
++		if (!eth->netdev[i])
++			continue;
++
++		err = mtk_mac_assign_address(eth, i, true);
++		if (err)
++			goto err_deinit_hw;
++	}
++
++	/* now actually assign MAC addresses to netdevs */
++	for (i = 0; i < MTK_MAX_DEVS; i++) {
++		if (!eth->netdev[i])
++			continue;
++
++		err = mtk_mac_assign_address(eth, i, false);
++		if (err)
++			goto err_deinit_hw;
++	}
++
+ 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_SHARED_INT)) {
+ 		err = devm_request_irq(eth->dev, eth->irq[MTK_FE_IRQ_SHARED],
+ 				       mtk_handle_irq, 0,
+@@ -5360,6 +5870,8 @@
+ 		dev_err(eth->dev, "failed to allocated dummy device\n");
+ 		goto err_unreg_netdev;
+ 	}
++	eth->dummy_dev->threaded = 1;
++	strcpy(eth->dummy_dev->name, "mtk_eth");
+ 	netif_napi_add(eth->dummy_dev, &eth->tx_napi, mtk_napi_tx);
+ 	netif_napi_add(eth->dummy_dev, &eth->rx_napi, mtk_napi_rx);
+ 
+@@ -5411,6 +5923,9 @@
+ 	mtk_mdio_cleanup(eth);
+ }
+ 
++#define DESC_SIZE(struct_name)				\
++	.desc_shift = const_ilog2(sizeof(struct_name))
++
+ static const struct mtk_soc_data mt2701_data = {
+ 	.reg_map = &mtk_reg_map,
+ 	.caps = MT7623_CAPS | MTK_HWLRO,
+@@ -5418,18 +5933,19 @@
+ 	.required_clks = MT7623_CLKS_BITMAP,
+ 	.required_pctl = true,
+ 	.version = 1,
++	.num_tx_queues = 16,
+ 	.tx = {
+-		.desc_size = sizeof(struct mtk_tx_dma),
++		DESC_SIZE(struct mtk_tx_dma),
+ 		.dma_max_len = MTK_TX_DMA_BUF_LEN,
+ 		.dma_len_offset = 16,
+ 		.dma_size = MTK_DMA_SIZE(2K),
+ 		.fq_dma_size = MTK_DMA_SIZE(2K),
+ 	},
+ 	.rx = {
+-		.desc_size = sizeof(struct mtk_rx_dma),
++		DESC_SIZE(struct mtk_rx_dma),
+ 		.irq_done_mask = MTK_RX_DONE_INT,
+ 		.dma_l4_valid = RX_DMA_L4_VALID,
+-		.dma_size = MTK_DMA_SIZE(2K),
++		.dma_size = MTK_DMA_SIZE(512),
+ 		.dma_max_len = MTK_TX_DMA_BUF_LEN,
+ 		.dma_len_offset = 16,
+ 	},
+@@ -5445,19 +5961,20 @@
+ 	.offload_version = 1,
+ 	.ppe_num = 1,
+ 	.hash_offset = 2,
++	.num_tx_queues = 16,
+ 	.foe_entry_size = MTK_FOE_ENTRY_V1_SIZE,
+ 	.tx = {
+-		.desc_size = sizeof(struct mtk_tx_dma),
++		DESC_SIZE(struct mtk_tx_dma),
+ 		.dma_max_len = MTK_TX_DMA_BUF_LEN,
+ 		.dma_len_offset = 16,
+ 		.dma_size = MTK_DMA_SIZE(2K),
+ 		.fq_dma_size = MTK_DMA_SIZE(2K),
+ 	},
+ 	.rx = {
+-		.desc_size = sizeof(struct mtk_rx_dma),
++		DESC_SIZE(struct mtk_rx_dma),
+ 		.irq_done_mask = MTK_RX_DONE_INT,
+ 		.dma_l4_valid = RX_DMA_L4_VALID,
+-		.dma_size = MTK_DMA_SIZE(2K),
++		.dma_size = MTK_DMA_SIZE(512),
+ 		.dma_max_len = MTK_TX_DMA_BUF_LEN,
+ 		.dma_len_offset = 16,
+ 	},
+@@ -5475,19 +5992,20 @@
+ 	.ppe_num = 1,
+ 	.hash_offset = 2,
+ 	.has_accounting = true,
++	.num_tx_queues = 16,
+ 	.foe_entry_size = MTK_FOE_ENTRY_V1_SIZE,
+ 	.tx = {
+-		.desc_size = sizeof(struct mtk_tx_dma),
++		DESC_SIZE(struct mtk_tx_dma),
+ 		.dma_max_len = MTK_TX_DMA_BUF_LEN,
+ 		.dma_len_offset = 16,
+ 		.dma_size = MTK_DMA_SIZE(2K),
+ 		.fq_dma_size = MTK_DMA_SIZE(2K),
+ 	},
+ 	.rx = {
+-		.desc_size = sizeof(struct mtk_rx_dma),
++		DESC_SIZE(struct mtk_rx_dma),
+ 		.irq_done_mask = MTK_RX_DONE_INT,
+ 		.dma_l4_valid = RX_DMA_L4_VALID,
+-		.dma_size = MTK_DMA_SIZE(2K),
++		.dma_size = MTK_DMA_SIZE(512),
+ 		.dma_max_len = MTK_TX_DMA_BUF_LEN,
+ 		.dma_len_offset = 16,
+ 	},
+@@ -5503,20 +6021,21 @@
+ 	.offload_version = 1,
+ 	.ppe_num = 1,
+ 	.hash_offset = 2,
++	.num_tx_queues = 16,
+ 	.foe_entry_size = MTK_FOE_ENTRY_V1_SIZE,
+ 	.disable_pll_modes = true,
+ 	.tx = {
+-		.desc_size = sizeof(struct mtk_tx_dma),
++		DESC_SIZE(struct mtk_tx_dma),
+ 		.dma_max_len = MTK_TX_DMA_BUF_LEN,
+ 		.dma_len_offset = 16,
+ 		.dma_size = MTK_DMA_SIZE(2K),
+ 		.fq_dma_size = MTK_DMA_SIZE(2K),
+ 	},
+ 	.rx = {
+-		.desc_size = sizeof(struct mtk_rx_dma),
++		DESC_SIZE(struct mtk_rx_dma),
+ 		.irq_done_mask = MTK_RX_DONE_INT,
+ 		.dma_l4_valid = RX_DMA_L4_VALID,
+-		.dma_size = MTK_DMA_SIZE(2K),
++		.dma_size = MTK_DMA_SIZE(512),
+ 		.dma_max_len = MTK_TX_DMA_BUF_LEN,
+ 		.dma_len_offset = 16,
+ 	},
+@@ -5531,18 +6050,19 @@
+ 	.required_pctl = false,
+ 	.has_accounting = true,
+ 	.version = 1,
++	.num_tx_queues = 16,
+ 	.tx = {
+-		.desc_size = sizeof(struct mtk_tx_dma),
++		DESC_SIZE(struct mtk_tx_dma),
+ 		.dma_max_len = MTK_TX_DMA_BUF_LEN,
+ 		.dma_len_offset = 16,
+ 		.dma_size = MTK_DMA_SIZE(2K),
+ 		.fq_dma_size = MTK_DMA_SIZE(2K),
+ 	},
+ 	.rx = {
+-		.desc_size = sizeof(struct mtk_rx_dma),
++		DESC_SIZE(struct mtk_rx_dma),
+ 		.irq_done_mask = MTK_RX_DONE_INT,
+ 		.dma_l4_valid = RX_DMA_L4_VALID,
+-		.dma_size = MTK_DMA_SIZE(2K),
++		.dma_size = MTK_DMA_SIZE(512),
+ 		.dma_max_len = MTK_TX_DMA_BUF_LEN,
+ 		.dma_len_offset = 16,
+ 	},
+@@ -5560,21 +6080,22 @@
+ 	.ppe_num = 2,
+ 	.hash_offset = 4,
+ 	.has_accounting = true,
++	.num_tx_queues = 16,
+ 	.foe_entry_size = MTK_FOE_ENTRY_V2_SIZE,
+ 	.tx = {
+-		.desc_size = sizeof(struct mtk_tx_dma_v2),
++		DESC_SIZE(struct mtk_tx_dma_v2),
+ 		.dma_max_len = MTK_TX_DMA_BUF_LEN_V2,
+ 		.dma_len_offset = 8,
+ 		.dma_size = MTK_DMA_SIZE(2K),
+ 		.fq_dma_size = MTK_DMA_SIZE(2K),
+ 	},
+ 	.rx = {
+-		.desc_size = sizeof(struct mtk_rx_dma),
++		DESC_SIZE(struct mtk_rx_dma),
+ 		.irq_done_mask = MTK_RX_DONE_INT,
+ 		.dma_l4_valid = RX_DMA_L4_VALID_V2,
+ 		.dma_max_len = MTK_TX_DMA_BUF_LEN,
+ 		.dma_len_offset = 16,
+-		.dma_size = MTK_DMA_SIZE(2K),
++		.dma_size = MTK_DMA_SIZE(512),
+ 	},
+ };
+ 
+@@ -5590,20 +6111,52 @@
+ 	.ppe_num = 2,
+ 	.hash_offset = 4,
+ 	.has_accounting = true,
++	.num_tx_queues = 16,
+ 	.foe_entry_size = MTK_FOE_ENTRY_V2_SIZE,
+ 	.tx = {
+-		.desc_size = sizeof(struct mtk_tx_dma_v2),
++		DESC_SIZE(struct mtk_tx_dma_v2),
+ 		.dma_max_len = MTK_TX_DMA_BUF_LEN_V2,
+ 		.dma_len_offset = 8,
+ 		.dma_size = MTK_DMA_SIZE(2K),
+ 		.fq_dma_size = MTK_DMA_SIZE(2K),
+ 	},
+ 	.rx = {
+-		.desc_size = sizeof(struct mtk_rx_dma),
++		DESC_SIZE(struct mtk_rx_dma),
+ 		.irq_done_mask = MTK_RX_DONE_INT,
+ 		.dma_l4_valid = RX_DMA_L4_VALID_V2,
+ 		.dma_max_len = MTK_TX_DMA_BUF_LEN,
+ 		.dma_len_offset = 16,
++		.dma_size = MTK_DMA_SIZE(1K),
++	},
++};
++
++static const struct mtk_soc_data mt7987_data = {
++	.reg_map = &mt7988_reg_map,
++	.ana_rgc3 = 0x128,
++	.caps = MT7987_CAPS,
++	.hw_features = MTK_HW_FEATURES,
++	.required_clks = MT7987_CLKS_BITMAP,
++	.required_pctl = false,
++	.version = 3,
++	.offload_version = 2,
++	.ppe_num = 2,
++	.hash_offset = 4,
++	.has_accounting = true,
++	.num_tx_queues = 32,
++	.foe_entry_size = MTK_FOE_ENTRY_V3_SIZE,
++	.tx = {
++		DESC_SIZE(struct mtk_tx_dma_v2),
++		.dma_max_len = MTK_TX_DMA_BUF_LEN_V2,
++		.dma_len_offset = 8,
++		.dma_size = MTK_DMA_SIZE(2K),
++		.fq_dma_size = MTK_DMA_SIZE(4K),
++	},
++	.rx = {
++		DESC_SIZE(struct mtk_rx_dma_v2),
++		.irq_done_mask = MTK_RX_DONE_INT_V2,
++		.dma_l4_valid = RX_DMA_L4_VALID_V2,
++		.dma_max_len = MTK_TX_DMA_BUF_LEN_V2,
++		.dma_len_offset = 8,
+ 		.dma_size = MTK_DMA_SIZE(2K),
+ 	},
+ };
+@@ -5620,16 +6173,17 @@
+ 	.ppe_num = 3,
+ 	.hash_offset = 4,
+ 	.has_accounting = true,
++	.num_tx_queues = 32,
+ 	.foe_entry_size = MTK_FOE_ENTRY_V3_SIZE,
+ 	.tx = {
+-		.desc_size = sizeof(struct mtk_tx_dma_v2),
++		DESC_SIZE(struct mtk_tx_dma_v2),
+ 		.dma_max_len = MTK_TX_DMA_BUF_LEN_V2,
+ 		.dma_len_offset = 8,
+ 		.dma_size = MTK_DMA_SIZE(2K),
+ 		.fq_dma_size = MTK_DMA_SIZE(4K),
+ 	},
+ 	.rx = {
+-		.desc_size = sizeof(struct mtk_rx_dma_v2),
++		DESC_SIZE(struct mtk_rx_dma_v2),
+ 		.irq_done_mask = MTK_RX_DONE_INT_V2,
+ 		.dma_l4_valid = RX_DMA_L4_VALID_V2,
+ 		.dma_max_len = MTK_TX_DMA_BUF_LEN_V2,
+@@ -5646,18 +6200,18 @@
+ 	.required_pctl = false,
+ 	.version = 1,
+ 	.tx = {
+-		.desc_size = sizeof(struct mtk_tx_dma),
++		DESC_SIZE(struct mtk_tx_dma),
+ 		.dma_max_len = MTK_TX_DMA_BUF_LEN,
+ 		.dma_len_offset = 16,
+ 		.dma_size = MTK_DMA_SIZE(2K),
+ 	},
+ 	.rx = {
+-		.desc_size = sizeof(struct mtk_rx_dma),
++		DESC_SIZE(struct mtk_rx_dma),
+ 		.irq_done_mask = MTK_RX_DONE_INT,
+ 		.dma_l4_valid = RX_DMA_L4_VALID_PDMA,
+ 		.dma_max_len = MTK_TX_DMA_BUF_LEN,
+ 		.dma_len_offset = 16,
+-		.dma_size = MTK_DMA_SIZE(2K),
++		.dma_size = MTK_DMA_SIZE(256),
+ 	},
+ };
+ 
+@@ -5669,6 +6223,7 @@
+ 	{ .compatible = "mediatek,mt7629-eth", .data = &mt7629_data },
+ 	{ .compatible = "mediatek,mt7981-eth", .data = &mt7981_data },
+ 	{ .compatible = "mediatek,mt7986-eth", .data = &mt7986_data },
++	{ .compatible = "mediatek,mt7987-eth", .data = &mt7987_data },
+ 	{ .compatible = "mediatek,mt7988-eth", .data = &mt7988_data },
+ 	{ .compatible = "ralink,rt5350-eth", .data = &rt5350_data },
+ 	{},

@@ -1,0 +1,28 @@
+diff -ruN -x '*.rej' -x '*.orig' -x include-prefixes k618p/drivers/net/dsa/Kconfig k618/drivers/net/dsa/Kconfig
+--- a/drivers/net/dsa/Kconfig	2026-10-03 12:39:03.000000000 +0200
++++ b/drivers/net/dsa/Kconfig	2026-10-09 04:14:27.292085430 +0200
+@@ -24,6 +24,15 @@
+ 	  This enables support for a fake mock-up switch chip which
+ 	  exercises the DSA APIs.
+ 
++config NET_DSA_AN8855
++	tristate "Airoha AN8855 Ethernet switch support"
++	depends on MFD_AIROHA_AN8855
++	depends on NET_DSA
++	select NET_DSA_TAG_MTK
++	help
++	  This enables support for the Airoha AN8855 Ethernet switch
++	  chip.
++
+ source "drivers/net/dsa/hirschmann/Kconfig"
+ 
+ source "drivers/net/dsa/lantiq/Kconfig"
+@@ -74,6 +83,8 @@
+ 
+ source "drivers/net/dsa/mv88e6xxx/Kconfig"
+ 
++source "drivers/net/dsa/mxl862xx/Kconfig"
++
+ source "drivers/net/dsa/ocelot/Kconfig"
+ 
+ source "drivers/net/dsa/qca/Kconfig"

@@ -1,0 +1,28 @@
+diff -ruN -x '*.rej' -x '*.orig' -x include-prefixes k618p/drivers/net/dsa/mxl862xx/mxl862xx-host.h k618/drivers/net/dsa/mxl862xx/mxl862xx-host.h
+--- a/drivers/net/dsa/mxl862xx/mxl862xx-host.h	1970-01-01 01:00:00.000000000 +0100
++++ b/drivers/net/dsa/mxl862xx/mxl862xx-host.h	2026-10-09 04:14:27.308908212 +0200
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++
++#ifndef __MXL862XX_HOST_H
++#define __MXL862XX_HOST_H
++
++#include "mxl862xx.h"
++
++void mxl862xx_host_init(struct mxl862xx_priv *priv);
++void mxl862xx_host_shutdown(struct mxl862xx_priv *priv);
++int mxl862xx_api_wrap(struct mxl862xx_priv *priv, u16 cmd, void *data, u16 size,
++		      bool read, bool quiet);
++
++#define MXL862XX_API_WRITE(dev, cmd, data) \
++	mxl862xx_api_wrap(dev, cmd, &(data), sizeof((data)), false, false)
++#define MXL862XX_API_READ(dev, cmd, data) \
++	mxl862xx_api_wrap(dev, cmd, &(data), sizeof((data)), true, false)
++#define MXL862XX_API_READ_QUIET(dev, cmd, data) \
++	mxl862xx_api_wrap(dev, cmd, &(data), sizeof((data)), true, true)
++
++int mxl862xx_reset(struct mxl862xx_priv *priv);
++int mxl862xx_smdio_read(struct mxl862xx_priv *priv, u32 addr);
++int mxl862xx_smdio_write(struct mxl862xx_priv *priv, u32 addr, u16 val);
++
++#endif /* __MXL862XX_HOST_H */

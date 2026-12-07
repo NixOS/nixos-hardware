@@ -1,0 +1,17 @@
+diff -ruN -x '*.rej' -x '*.orig' -x include-prefixes k618p/drivers/net/dsa/mxl862xx/Kconfig k618/drivers/net/dsa/mxl862xx/Kconfig
+--- a/drivers/net/dsa/mxl862xx/Kconfig	1970-01-01 01:00:00.000000000 +0100
++++ b/drivers/net/dsa/mxl862xx/Kconfig	2026-10-09 04:14:27.292996045 +0200
+@@ -0,0 +1,13 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config NET_DSA_MXL862
++	tristate "MaxLinear MxL862xx"
++	depends on NET_DSA
++	select CRC16
++	select NET_DSA_TAG_MXL_862XX
++	select NET_DSA_TAG_MXL_862XX_8021Q
++	help
++	  This enables support for the MaxLinear MxL862xx switch family.
++	  These switches have two 10GE SerDes interfaces, one typically
++	  used as CPU port.
++	   - MxL86282 has eight 2.5 Gigabit PHYs
++	   - MxL86252 has five 2.5 Gigabit PHYs

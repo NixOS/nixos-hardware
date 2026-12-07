@@ -1,0 +1,12 @@
+diff -ruN -x '*.rej' -x '*.orig' -x include-prefixes k618p/include/dt-bindings/phy/phy.h k618/include/dt-bindings/phy/phy.h
+--- a/include/dt-bindings/phy/phy.h	2026-10-03 12:39:03.000000000 +0200
++++ b/include/dt-bindings/phy/phy.h	2026-10-09 04:14:27.367333922 +0200
+@@ -24,4 +24,8 @@
+ #define PHY_TYPE_CPHY		11
+ #define PHY_TYPE_USXGMII	12
+ 
++#define PHY_POL_NORMAL		0
++#define PHY_POL_INVERT		1
++#define PHY_POL_AUTO		2
++
+ #endif /* _DT_BINDINGS_PHY */

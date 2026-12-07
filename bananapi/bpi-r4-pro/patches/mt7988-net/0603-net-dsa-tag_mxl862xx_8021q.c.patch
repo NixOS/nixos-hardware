@@ -1,0 +1,77 @@
+diff -ruN -x '*.rej' -x '*.orig' -x include-prefixes k618p/net/dsa/tag_mxl862xx_8021q.c k618/net/dsa/tag_mxl862xx_8021q.c
+--- a/net/dsa/tag_mxl862xx_8021q.c	1970-01-01 01:00:00.000000000 +0100
++++ b/net/dsa/tag_mxl862xx_8021q.c	2026-10-09 04:14:27.320438857 +0200
+@@ -0,0 +1,73 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * DSA 802.1Q-based tag driver for MaxLinear MxL862xx switches
++ *
++ * Uses the DSA tag_8021q framework to encode port information in
++ * 802.1Q VLAN tags instead of the native 8-byte MxL862xx special tag.
++ *
++ * Copyright (C) 2025 Daniel Golle <daniel@makrotopia.org>
++ */
++
++#include <linux/dsa/8021q.h>
++
++#include "tag.h"
++#include "tag_8021q.h"
++
++#define MXL862_8021Q_NAME "mxl862xx-8021q"
++
++static struct sk_buff *mxl862_8021q_xmit(struct sk_buff *skb,
++					 struct net_device *netdev)
++{
++	struct dsa_port *dp = dsa_user_to_port(netdev);
++	u16 tx_vid = dsa_tag_8021q_standalone_vid(dp);
++	u16 queue_mapping = skb_get_queue_mapping(skb);
++	u8 pcp = netdev_txq_to_tc(netdev, queue_mapping);
++
++	/*
++	 * Re-key skb->queue_mapping to the DSA user port index so that
++	 * conduit drivers (e.g. mtk_eth_soc) can map it to a per-port
++	 * QDMA TX queue. Must happen after reading the original
++	 * queue_mapping for PCP derivation.
++	 */
++	skb_set_queue_mapping(skb, dp->index);
++
++	return dsa_8021q_xmit(skb, netdev, ETH_P_8021Q,
++			      (pcp << VLAN_PRIO_SHIFT) | tx_vid);
++}
++
++static struct sk_buff *mxl862_8021q_rcv(struct sk_buff *skb,
++					struct net_device *netdev)
++{
++	int src_port = -1, switch_id = -1, vbid = -1;
++	int vid = -1;
++
++	dsa_8021q_rcv(skb, &src_port, &switch_id, &vbid, &vid);
++
++	skb->dev = dsa_tag_8021q_find_user(netdev, src_port, switch_id,
++					    vid, vbid);
++	if (!skb->dev) {
++		net_warn_ratelimited("%s: dropped frame: src_port=%d switch_id=%d vid=%d vbid=%d\n",
++				     netdev->name, src_port, switch_id,
++				     vid, vbid);
++		return NULL;
++	}
++
++	dsa_default_offload_fwd_mark(skb);
++
++	return skb;
++}
++
++static const struct dsa_device_ops mxl862_8021q_netdev_ops = {
++	.name			= MXL862_8021Q_NAME,
++	.proto			= DSA_TAG_PROTO_MXL862_8021Q,
++	.xmit			= mxl862_8021q_xmit,
++	.rcv			= mxl862_8021q_rcv,
++	.needed_headroom	= VLAN_HLEN,
++	.promisc_on_conduit	= true,
++};
++
++MODULE_DESCRIPTION("DSA tag driver for MaxLinear MxL862xx switches, using VLAN");
++MODULE_LICENSE("GPL");
++MODULE_ALIAS_DSA_TAG_DRIVER(DSA_TAG_PROTO_MXL862_8021Q, MXL862_8021Q_NAME);
++
++module_dsa_tag_driver(mxl862_8021q_netdev_ops);

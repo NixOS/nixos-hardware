@@ -1,0 +1,43 @@
+diff -ruN -x '*.rej' -x '*.orig' -x include-prefixes k618p/drivers/net/pcs/Kconfig k618/drivers/net/pcs/Kconfig
+--- a/drivers/net/pcs/Kconfig	2026-10-03 12:39:03.000000000 +0200
++++ b/drivers/net/pcs/Kconfig	2026-10-09 04:14:27.340851597 +0200
+@@ -5,6 +5,13 @@
+ 
+ menu "PCS device drivers"
+ 
++config FWNODE_PCS
++	bool "PCS Firmware Node"
++	depends on (ACPI || OF)
++	depends on PHYLINK
++	help
++		Firmware node PCS accessors
++
+ config PCS_XPCS
+ 	tristate "Synopsys DesignWare Ethernet XPCS"
+ 	select PHYLINK
+@@ -20,11 +27,25 @@
+ 
+ config PCS_MTK_LYNXI
+ 	tristate
++	select PHY_COMMON_PROPS
+ 	select REGMAP
+ 	help
+ 	  This module provides helpers to phylink for managing the LynxI PCS
+ 	  which is part of MediaTek's SoC and Ethernet switch ICs.
+ 
++config PCS_MTK_USXGMII
++	tristate "MediaTek USXGMII PCS"
++	select FWNODE_PCS
++	select PCS_MTK_LYNXI
++	select PHY_COMMON_PROPS
++	select PHYLINK
++	imply PHY_MTK_PEXTP
++	help
++	  This module provides a driver for MediaTek's USXGMII PCS supporting
++	  10GBase-R, 5GBase-R and USXGMII interface modes.
++	  1000Base-X, 2500Base-X and Cisco SGMII are supported on the same
++	  differential pairs via an embedded LynxI PCS.
++
+ config PCS_RZN1_MIIC
+ 	tristate "Renesas RZ/N1, RZ/N2H, RZ/T2H MII converter"
+ 	depends on OF

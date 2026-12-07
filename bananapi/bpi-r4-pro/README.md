@@ -5,7 +5,7 @@ board, built around the MediaTek MT7988A SoC (4× Cortex-A73, aarch64).
 
 > **Note on the kernel pin.** This module builds nixpkgs' `linux_6_18` pinned
 > to a specific point release (see `linux.nix`, `patchBase`), because the
-> OpenWrt MT7988 networking delta in `patches/` is rebased onto that exact
+> OpenWrt MT7988 networking delta in `patches/mt7988-net/` is rebased onto that exact
 > kernel. It is deliberately NOT a tracking kernel: following nixpkgs' 6.18.x
 > bumps would rebase the patch set on every unrelated nixpkgs update. Moving
 > the pin forward is a single unit of work together with rebasing the patches.
@@ -28,7 +28,7 @@ switch (MxL86252) CPU conduit and the SFP+ cages cannot come up: the 10G
 WAN/LAN is simply unsupported on mainline. The module therefore builds
 nixpkgs' `linux_6_18` with the OpenWrt MT7988 networking delta (mtk_eth_soc
 USXGMII + DSA mxl862xx + PCS mtk-usxgmii/lynxi), plus the AS21010 10G PHY and
-TX-timeout recovery fixes (see `patches/`, GPL-2.0, via the
+TX-timeout recovery fixes (see `patches/mt7988-net/`, GPL-2.0, via the
 `ly4096x/BananaPi-R4-Pro-8X-OS` tree).
 
 The board DTS itself only landed upstream in Linux 6.19, and its dtsi does not
