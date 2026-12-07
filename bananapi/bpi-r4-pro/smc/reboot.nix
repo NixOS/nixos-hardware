@@ -81,6 +81,13 @@ let
         pkgs.gnumake
         pkgs.gcc
         pkgs.binutils
+        # The board kernel is built with DEBUG_INFO_BTF, so kbuild's
+        # Makefile.modfinal runs `pahole` to generate BTF for this out-of-tree
+        # module (BTF [M] dev_reboot.ko).  Without it the module build dies:
+        #   sh: line 1: pahole: command not found
+        #   Makefile.modfinal:57: dev_reboot.ko] Error 127
+        # which failed dev_reboot -> linux-6.18.55-modules -> the whole closure.
+        pkgs.pahole
       ];
 
       buildPhase = ''
