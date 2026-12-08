@@ -1,0 +1,30 @@
+From: bananapi-bpi-r4-pro fork <nix@bpi-r4-pro>
+Subject: [PATCH] tools/types: define __u128/__s128 for glibc 2.44 host tools
+
+glibc 2.44's aarch64 <asm/sigcontext.h> references __u128 (SVE register
+state). The kernel tools that include glibc's <signal.h> (notably
+resolve_btfids' bundled git/libsubcmd: sigchain.c, pager.c,
+run-command.c) then fail to compile against 6.18.55's tools headers,
+which do not provide __u128:
+
+  error: unknown type name '__u128'; did you mean '__u32'?
+    __u128 vregs[32];
+
+6.18.66 fixed this by adding the __s128/__u128 typedefs to
+tools/include/linux/types.h. Backport that exact change so the board's
+pinned 6.18.55 kernel (and its BTF host tools) build against glibc 2.44.
+
+--- a/tools/include/linux/types.h
++++ b/tools/include/linux/types.h
+@@ -25,6 +25,11 @@
+ 	__GFP_HIGH
+ } gfp_t;
+ 
++#ifdef __SIZEOF_INT128__
++typedef __signed__ __int128 __s128 __attribute__((aligned(16)));
++typedef unsigned __int128 __u128 __attribute__((aligned(16)));
++#endif
++
+ /*
+  * We define u64 as uint64_t for every architecture
+  * so that we can print it with "%"PRIx64 without getting warnings.
