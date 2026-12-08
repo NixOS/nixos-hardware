@@ -57,6 +57,15 @@ let
   cfg = config.hardware.bananapi.bpi-r4-pro;
   kernel = config.boot.kernelPackages.kernel;
 
+  # KBUILD's ARCH name for the kernels this profile supports.  Only arm64 is
+  # meaningful here (the board is aarch64-only); anything else is a mistake we
+  # want to see at eval time rather than as a confusing missing-Makefile error.
+  kernelArch =
+    if kernel.stdenv.hostPlatform.isAarch64 then
+      "arm64"
+    else
+      throw "bananapi/bpi-r4-pro: the board kernel must be arm64, got ${kernel.stdenv.hostPlatform.system}";
+
   moduleVersion = "1";
 
   # Sources only: *.nix must not end up inside the module build tree.
@@ -69,21 +78,28 @@ let
 
   buildIt =
     pname: tools: extra:
-    pkgs.stdenvNoCC.mkDerivation ({
+    pkgs.stdenv.mkDerivation ({
       inherit pname src;
       version = moduleVersion;
 
+      # The module is built by KBUILD, which on a cross build must be told the
+      # target ARCH (it otherwise defaults to the build machine's, and then
+      # looks for arch/x86/Makefile inside an arm64 kernel) and the toolchain
+      # prefix. `targetPrefix` is empty on a native aarch64 host, so one command
+      # works for both.
       nativeBuildInputs = [
-        pkgs.gnumake
-        pkgs.gcc
-        pkgs.binutils
+        # Build-side tools: they run on the build machine, so take them from
+        # buildPackages (an aarch64 `make`/`pahole` would only run under
+        # emulation during a cross build).
+        pkgs.buildPackages.gnumake
+        pkgs.buildPackages.binutils
         # The board kernel is built with DEBUG_INFO_BTF, so kbuild's
         # Makefile.modfinal runs `pahole` to generate BTF for this out-of-tree
         # module (BTF [M] dev_reboot.ko).  Without it the module build dies:
         #   sh: line 1: pahole: command not found
         #   Makefile.modfinal:57: dev_reboot.ko] Error 127
         # which failed dev_reboot -> linux-6.18.55-modules -> the whole closure.
-        pkgs.pahole
+        pkgs.buildPackages.pahole
         # nixpkgs 26.11 signs modules with kmodigest (`cmd_sign` in
         # common-flags.nix) and `build.nix` concatenates each module's
         # `<module>.ko.cer` into the tree's modules.cer:
@@ -93,12 +109,15 @@ let
         #   cat: kernel/drivers/misc/dev_reboot.ko.cer: No such file or directory
         # and the whole linux-*-modules derivation dies (exit 123). Generate the
         # same certificate here and install it beside the .ko.
-        pkgs.kmodigest
+        pkgs.buildPackages.kmodigest
       ];
 
       buildPhase = ''
         runHook preBuild
-        make -C ${kernel.dev}/lib/modules/${kernel.modDirVersion}/build M=$PWD ${pname}.ko
+        make -C ${kernel.dev}/lib/modules/${kernel.modDirVersion}/build \
+          ARCH=${kernelArch} \
+          CROSS_COMPILE=${pkgs.stdenv.cc.targetPrefix} \
+          M=$PWD ${pname}.ko
         # The userspace tools are NOT kernel modules and the kbuild Makefile
         # (obj-m only) never produces them.  Compile them here with the stdenv
         # toolchain; without this the install below failed with
