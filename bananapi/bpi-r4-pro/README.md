@@ -176,6 +176,9 @@ Validated on the 4E board:
 - Wi-Fi AP: the MT7996 runs hostapd on all three bands (2.4/5/6 GHz), with the
   VAPs bridged onto the tenant VLAN planes and real clients passing traffic
   through them
+- cross builds: evaluating this module in a `nixosConfigurations.<host>-cross-x86_64`
+  variant builds the whole system (kernel, out-of-tree `dev_reboot` module and
+  userland) from x86_64 for aarch64, and the result boots on the board
 
 Not yet validated — do not assume these work:
 
