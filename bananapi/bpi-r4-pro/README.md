@@ -3,12 +3,19 @@
 NixOS support for the [Banana Pi BPI-R4 Pro](https://www.banana-pi.org/) router
 board, built around the MediaTek MT7988A SoC (4× Cortex-A73, aarch64).
 
-> **Note on the kernel pin.** This module builds nixpkgs' `linux_6_18` pinned
-> to a specific point release (see `linux.nix`, `patchBase`), because the
-> OpenWrt MT7988 networking delta in `patches/mt7988-net/` is rebased onto that exact
-> kernel. It is deliberately NOT a tracking kernel: following nixpkgs' 6.18.x
-> bumps would rebase the patch set on every unrelated nixpkgs update. Moving
-> the pin forward is a single unit of work together with rebasing the patches.
+> **Note on the kernel version.** This module applies the OpenWrt MT7988
+> networking delta to `hardware.bananapi.bpi-r4-pro.kernel.baseKernel`, which
+> defaults to nixpkgs' tracking `linux_6_18`. The delta is fetched by hash from
+> the vendor tree rather than vendored here; only the handful of files whose
+> hunks conflict with the base kernel are kept rebased in
+> `patches/mt7988-net/`.
+>
+> The delta is rebased onto **one** point release (6.18.55 at the time of
+> writing, see `kernel.expectedPatchBase`). A different 6.18.x rejects hunks,
+> so **the version is the consumer's choice**: pass a matching kernel via
+> `kernel.baseKernel` if your nixpkgs tracks another point release. The module
+> warns when the base kernel does not match, and moving the target forward is a
+> single unit of work together with rebasing the local patches.
 
 ## Hardware (4E variant)
 

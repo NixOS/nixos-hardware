@@ -22,31 +22,43 @@
 let
   cfg = config.hardware.bananapi.bpi-r4-pro;
 
-  # The patch set in ./patches is rebased onto linux 6.18.5.
+  # The patch set in ./patches is rebased onto linux 6.18.55.
   #
-  # `pkgs.linux_6_18` is mainline.nix, a TRACKING kernel: its version comes from
-  # kernels-org.json (branch = "6.18"), so it moves to a new point release
-  # whenever nixpkgs is updated -- 6.18.62 at the time of writing.  The patch
-  # then fails with
+  # This profile deliberately does NOT pin the kernel.  `pkgs.linux_6_18` is
+  # mainline.nix, a TRACKING kernel driven by kernels-org.json, so it moves to a
+  # new point release whenever nixpkgs is updated -- and the delta does not
+  # apply to a different point release (verified on 6.18.66: mtk_eth_soc.c/h,
+  # mtk_ppe.c, mtk_wed_mcu.c, pcs-mtk-lynxi.c and phylink.c all reject hunks, and
+  # `patch -F3` does not recover them).
   #
-  #   Hunk #6 FAILED at 142.   drivers/net/pcs/pcs-mtk-lynxi.c
+  # So the kernel version is the CONSUMER's decision:
+  # {option}`hardware.bananapi.bpi-r4-pro.kernel.baseKernel` accepts any 6.18
+  # package.  A consumer whose nixpkgs tracks a different point release must
+  # pass a matching kernel there (typically linux_6_18 with argsOverride set to
+  # the release the patches target).  A mismatch is reported as a warning naming
+  # this option, then by the patch phase rejecting hunks -- a visible, localised
+  # failure rather than a silently wrong kernel.
   #
-  # which surfaces far from the cause, as a failed btrfs-fs.img deep inside the
-  # SD-image closure.
-  #
-  # Pin the base here.  mainline.nix applies `args.argsOverride` AFTER the
-  # json-derived version/src, which is why this works and
-  # `linux_6_18.override { version = ...; }` does not (verified: that produced
-  # src linux-6.18.62.tar.xz regardless).
-  #
-  # Moving to a newer 6.18.x means rebasing the patch set and bumping
-  # patchBase together -- they are one unit.
-  #
-  # patchBase/srcHash/baseKernel are options (declared in ./default.nix beside
-  # the other board options) so a user can move the pin, and so that the
-  # failure mode when nixpkgs drops 6.18 is a sentence naming this profile
-  # instead of a bare `linux_6_18` throw from deep inside the kernel build.
-  patchBase = cfg.kernel.patchBase;
+  # Moving the target forward is one unit of work: update the vendor URL/commit
+  # and hash below, regenerate ./patches/mt7988-net/, and bump
+  # {option}`kernel.expectedPatchBase`.
+
+  # The vendor delta, fetched by hash from the tree it came from (GPL-2.0,
+  # ly4096x/BananaPi-R4-Pro-8X-OS).  It is a 571 KiB patch, so keeping it out of
+  # this repository is what makes the profile reviewable; the four files whose
+  # hunks conflict with the base kernel are excluded here and kept rebased in
+  # ./patches/mt7988-net/ instead.
+  vendorDelta = pkgs.fetchpatch {
+    name = "openwrt-mt7988-net.patch";
+    url = "https://raw.githubusercontent.com/ly4096x/BananaPi-R4-Pro-8X-OS/c52b30c0a32adec47e451500e39c019917b44050/nixos/patches/openwrt-mt7988-net.patch";
+    hash = "sha256-rsXGhx9MWopNDEEjb9F9UW5VXuutGzU15URAHe6qOQ0=";
+    excludes = [
+      "drivers/net/ethernet/mediatek/mtk_eth_soc.c"
+      "drivers/net/ethernet/mediatek/mtk_eth_soc.h"
+      "drivers/net/ethernet/mediatek/mtk_wed_mcu.c"
+      "drivers/net/phy/phylink.c"
+    ];
+  };
 
   # The package set whose artifacts are built FOR THE BOARD.  In a cross build
   # (`pkgs` = build packages) that is pkgsCross; on a native aarch64 host it is
@@ -79,17 +91,15 @@ let
         older nixpkgs pinned as a separate flake input), or stop importing
         this profile.
       '';
-  # NOTE: this must be merged into ONE override below.  A second
-  # `baseKernel.override { ... }` REPLACES argsOverride wholesale and silently
-  # loses the pin (that is exactly how the version stayed at 6.18.62).
+  # NOTE: chaining overrides.  A consumer's `baseKernel` override sets
+  # `argsOverride`; this module's override below only adds kernelPatches and
+  # structuredExtraConfig, so the two compose.  Two overrides that BOTH set
+  # argsOverride would not: the outer one replaces it wholesale.
 
-  # The curated MT7988 networking delta, one patch per source file under
-  # ./patches/mt7988-net/.  It used to be a single 16,942-line
-  # `openwrt-mt7988-net-6.18.55.patch`; that is unreviewable and gives no
-  # bisectable unit when one driver regresses.  The numeric prefix fixes the
-  # application order, so the list is read from the directory instead of being
-  # repeated here (and cannot drift out of sync with the files).
-  mt7988NetPatches =
+  # The rebased hunks for the files excluded from `vendorDelta`, plus nothing
+  # else.  Read from the directory (sorted by the numeric prefix) so the list
+  # cannot drift out of sync with the files.
+  localNetPatches =
     let
       dir = ./patches/mt7988-net;
       names = builtins.attrNames (builtins.readDir dir);
@@ -99,8 +109,27 @@ let
       name = "mt7988-net/${lib.removeSuffix ".patch" n}";
       patch = dir + "/${n}";
     }) patches;
+
+  # Warn (do not fail) when the base kernel is not the point release the patch
+  # set targets.  The patch phase will reject hunks; saying so here names the
+  # option instead of leaving a bare Hunk FAILED.
+  patchBaseWarning =
+    lib.optionals (resolvedBaseKernel.modDirVersion != cfg.kernel.expectedPatchBase)
+      [
+        ''
+          hardware.bananapi.bpi-r4-pro: the MT7988 delta is rebased on Linux
+          ${cfg.kernel.expectedPatchBase} but the base kernel is
+          ${resolvedBaseKernel.modDirVersion}.  The patch phase will reject hunks.
+          Set hardware.bananapi.bpi-r4-pro.kernel.baseKernel to a
+          ${cfg.kernel.expectedPatchBase} package.
+        ''
+      ];
 in
 {
+  # The patch set is rebased on one point release; say so before the patch
+  # phase fails on a different one.
+  warnings = patchBaseWarning;
+
   # `pkgs` here is the MODULE's package set.  When the host is cross-built
   # (nixpkgs.buildPlatform = x86_64-linux, hostPlatform = aarch64-linux), that
   # is the BUILD package set, so `pkgs.linux_6_18` is an x86_64 kernel -- which
@@ -120,19 +149,6 @@ in
       # linuxPackagesFor then receives a function ("expected a set but found a
       # function").
       (resolvedBaseKernel.override (prev: {
-        # Pin the base kernel: linux_6_18 is mainline.nix and tracks 6.18.x
-        # from kernels-org.json, so it drifts to a new point release whenever
-        # nixpkgs moves.  mainline.nix applies argsOverride AFTER the
-        # json-derived version/src, which is why this works and
-        # `linux_6_18.override { version = ...; }` alone does not.
-        argsOverride = {
-          version = patchBase;
-          modDirVersion = patchBase;
-          src = kernelPkgs.fetchurl {
-            url = "mirror://kernel/linux/kernel/v6.x/linux-${patchBase}.tar.xz";
-            hash = cfg.kernel.srcHash;
-          };
-        };
         # Do NOT build the kernel tree's device trees.
         #
         # See the `overrideAttrs` below -- `override` cannot express this.  A
@@ -145,7 +161,13 @@ in
         # instead works because those are final attributes.
         kernelPatches =
           (prev.kernelPatches or [ ])
-          ++ mt7988NetPatches
+          ++ [
+            {
+              name = "openwrt-mt7988-net";
+              patch = vendorDelta;
+            }
+          ]
+          ++ localNetPatches
           ++ [
             # mt7530-mdio.c must match the delta's reworked mtk_pcs_lynxi_create()
             # signature (dev, fwnode, regmap, ana_rgc3), otherwise it is a real

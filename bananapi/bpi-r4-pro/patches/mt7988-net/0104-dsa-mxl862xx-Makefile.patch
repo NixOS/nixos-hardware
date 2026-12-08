@@ -1,7 +1,0 @@
-diff -ruN -x '*.rej' -x '*.orig' -x include-prefixes k618p/drivers/net/dsa/mxl862xx/Makefile k618/drivers/net/dsa/mxl862xx/Makefile
---- a/drivers/net/dsa/mxl862xx/Makefile	1970-01-01 01:00:00.000000000 +0100
-+++ b/drivers/net/dsa/mxl862xx/Makefile	2026-10-09 04:14:27.293144663 +0200
-@@ -0,0 +1,3 @@
-+# SPDX-License-Identifier: GPL-2.0
-+obj-$(CONFIG_NET_DSA_MXL862) += mxl862xx_dsa.o
-+mxl862xx_dsa-y := mxl862xx.o mxl862xx-host.o mxl862xx-phylink.o mxl862xx-fw.o
