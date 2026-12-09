@@ -95,6 +95,7 @@ See code for all available configurations.
 | --------------------------------------------------------------------------------- | ------------------------------------------------------- | -------------------------------------- |
 | [Acer Aspire 4810T](acer/aspire/4810t)                                            | `<nixos-hardware/acer/aspire/4810t>`                    | `acer-aspire-4810t`                    |
 | [Acer Nitro 5 (AN515-55)](acer/nitro/5/an515-55)                                  | `<nixos-hardware/acer/nitro/5/an515-55>`                | `acer-nitro-5-an515-55`                |
+| [Acer Nitro 5 (AN517-41)](acer/nitro/5/an517-41)                                  | `<nixos-hardware/acer/nitro/5/an517-41>`                | `acer-nitro-5-an517-41`                |
 | [Acer Predator Helios 300 (PH315-51)](acer/predator/helios/300/ph315-51/)         | `<nixos-hardware/acer/predator/helios/300/ph315-51/>`   | `acer-predator-helios-300-ph315-51`    |
 | [Acer Predator Helios 300 (G3-571)](acer/predator/helios/300/g3-571/)             | `<nixos-hardware/acer/predator/helios/300/g3-571/>`     | `acer-predator-helios-300-g3-571`      |
 | [Airis N990](airis/n990)                                                          | `<nixos-hardware/airis/n990>`                           | `airis-n990`                           |
