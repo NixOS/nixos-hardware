@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Wed, 25 Nov 2026 03:57:06 -0500
+Subject: [PATCH 04/36] spmi: pmic-arb: restore interrupt configuration after
+ hibernation
+
+The PMIC peripheral interrupt configuration (type, polarity, enable) and
+the arbiter's per-APID access enables are only programmed when an
+interrupt is requested. Resuming from hibernation follows a full power
+cycle, so the restored kernel finds them at their reset values or at
+whatever the boot kernel left, while it still believes its own
+configuration is in place.
+
+On the Lenovo ThinkPad X13s this leaves the power key interrupt disabled
+and the resin interrupt enabled as level triggered with no polarity,
+which produces a storm of key events right after resume.
+
+Program the configuration of every activated interrupt again in the
+restore_noirq phase.
+---
+ drivers/spmi/spmi-pmic-arb.c | 66 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 66 insertions(+)
+
+diff --git a/drivers/spmi/spmi-pmic-arb.c b/drivers/spmi/spmi-pmic-arb.c
+index 2e2cb4774..2610f00b0 100644
+--- a/drivers/spmi/spmi-pmic-arb.c
++++ b/drivers/spmi/spmi-pmic-arb.c
+@@ -2159,6 +2159,71 @@ static void spmi_pmic_arb_remove(struct platform_device *pdev)
+ 	spmi_pmic_arb_deregister_buses(pmic_arb);
+ }
+ 
++static void spmi_pmic_arb_bus_restore_irqs(struct spmi_pmic_arb_bus *bus)
++{
++	struct spmi_pmic_arb *pmic_arb = bus->pmic_arb;
++	struct irq_data *d;
++	unsigned int virq, type;
++	u8 sid, per, id, buf;
++	int apid;
++
++	for (apid = bus->min_apid; apid <= bus->max_apid; apid++) {
++		if (bus->apid_data[apid].irq_ee != pmic_arb->ee)
++			continue;
++
++		sid = (bus->apid_data[apid].ppid >> 8) & 0x1F;
++		per = bus->apid_data[apid].ppid & 0xFF;
++
++		for (id = 0; id < 8; id++) {
++			virq = irq_find_mapping(bus->domain,
++						spec_to_hwirq(sid, per, id, apid));
++			if (!virq)
++				continue;
++
++			d = irq_domain_get_irq_data(bus->domain, virq);
++			if (!d || !irqd_is_activated(d))
++				continue;
++
++			buf = BIT(id);
++			qpnpint_spmi_write(d, QPNPINT_REG_EN_CLR, &buf, 1);
++			qpnpint_spmi_write(d, QPNPINT_REG_LATCHED_CLR, &buf, 1);
++
++			type = irqd_get_trigger_type(d);
++			if (type != IRQ_TYPE_NONE)
++				irq_set_irq_type(virq, type);
++
++			if (!irqd_irq_masked(d))
++				qpnpint_irq_unmask(d);
++		}
++	}
++}
++
++/*
++ * The PMIC peripheral interrupt configuration (type, polarity, enable) and
++ * the arbiter's per-APID enables are programmed when an interrupt is
++ * requested and are not saved anywhere else. Resuming from hibernation
++ * follows a full power cycle, after which they hold their reset values or
++ * whatever the boot kernel left behind, while the restored kernel still
++ * believes its own configuration is in place. Interrupts may then be dead
++ * (e.g. the power key) or fire in a storm (e.g. a level-triggered resin
++ * input with no polarity), so program everything again.
++ */
++static int spmi_pmic_arb_restore_noirq(struct device *dev)
++{
++	struct spmi_pmic_arb *pmic_arb = dev_get_drvdata(dev);
++	int i;
++
++	for (i = 0; i < pmic_arb->buses_available; i++)
++		if (pmic_arb->buses[i])
++			spmi_pmic_arb_bus_restore_irqs(pmic_arb->buses[i]);
++
++	return 0;
++}
++
++static const struct dev_pm_ops spmi_pmic_arb_pm_ops = {
++	.restore_noirq = spmi_pmic_arb_restore_noirq,
++};
++
+ static const struct of_device_id spmi_pmic_arb_match_table[] = {
+ 	{ .compatible = "qcom,spmi-pmic-arb", },
+ 	{ .compatible = "qcom,x1e80100-spmi-pmic-arb", },
+@@ -2173,6 +2238,7 @@ static struct platform_driver spmi_pmic_arb_driver = {
+ 	.driver		= {
+ 		.name	= "spmi_pmic_arb",
+ 		.of_match_table = spmi_pmic_arb_match_table,
++		.pm	= pm_sleep_ptr(&spmi_pmic_arb_pm_ops),
+ 	},
+ };
+ module_platform_driver(spmi_pmic_arb_driver);

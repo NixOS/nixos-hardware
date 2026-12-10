@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Thu, 26 Nov 2026 13:21:33 -0500
+Subject: [PATCH 19/35] irqchip/gic-v3-its: map the devices and events again on
+ resume
+
+Resume restores the ITS registers, but the ITS still caches device and
+interrupt translation entries, and when the collections live in memory
+the boot CPU's redistributor is never told to read the LPI
+configuration again.
+
+After a restore from hibernation those caches can hold what the kernel
+that loaded the image set up: its own ITTs, in memory the restored
+kernel has since overwritten, and its own LPI configuration. MSIs are
+then translated into the wrong LPIs or dropped. On the Lenovo ThinkPad
+X13s the NVMe admin queue completes commands that the driver only
+finds by polling after its timeout, and the system hangs on I/O.
+
+After restoring each ITS, send INVALL for the boot CPU's collection and
+map every device and its events again from the restored kernel's
+tables.
+---
+ drivers/irqchip/irq-gic-v3-its.c | 34 ++++++++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/drivers/irqchip/irq-gic-v3-its.c b/drivers/irqchip/irq-gic-v3-its.c
+index c952c069f..0dda9cf69 100644
+--- a/drivers/irqchip/irq-gic-v3-its.c
++++ b/drivers/irqchip/irq-gic-v3-its.c
+@@ -5049,6 +5049,30 @@ static int its_save_disable(void *data)
+ 	return err;
+ }
+ 
++/*
++ * The ITS caches device and translation table entries. After a resume from
++ * hibernation those can still be the ones the kernel that loaded the image
++ * set up, pointing at ITTs in memory this kernel has since overwritten, so
++ * MSIs get translated into the wrong LPIs or dropped. Map every device and
++ * its events again from our tables.
++ */
++static void its_remap_devices(struct its_node *its)
++{
++	struct its_device *dev;
++	int event;
++
++	list_for_each_entry(dev, &its->its_device_list, entry) {
++		if (dev->event_map.vm)
++			continue;
++
++		its_send_mapd(dev, 1);
++		for_each_set_bit(event, dev->event_map.lpi_map,
++				 dev->event_map.nr_lpis)
++			its_send_mapti(dev, dev->event_map.lpi_base + event,
++				       event);
++	}
++}
++
+ static void its_restore_enable(void *data)
+ {
+ 	struct its_node *its;
+@@ -5105,6 +5129,16 @@ static void its_restore_enable(void *data)
+ 		if (its->collections[smp_processor_id()].col_id <
+ 		    GITS_TYPER_HCC(gic_read_typer(base + GITS_TYPER)))
+ 			its_cpu_init_collection(its);
++		else
++			/*
++			 * The redistributor of this CPU may still cache the
++			 * LPI configuration another kernel used, as after a
++			 * resume from hibernation. The other CPUs go through
++			 * its_cpu_init_collection() when they come back up.
++			 */
++			its_send_invall(its, &its->collections[smp_processor_id()]);
++
++		its_remap_devices(its);
+ 	}
+ 	raw_spin_unlock(&its_lock);
+ }

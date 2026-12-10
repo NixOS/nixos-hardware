@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Mon, 30 Nov 2026 21:41:20 -0500
+Subject: [PATCH 24/35] usb: dwc3: core: initialize the host controller again
+ after hibernation
+
+dwc3 uses the system suspend callbacks for every hibernation phase, so a
+host controller allowed to wake the system skips dwc3_core_exit() at
+freeze and the full initialization at restore, counting on the
+controller to keep its state. Across hibernation it does not: the
+controller loses power, or the kernel that loads the image resets it.
+After the restore the core is left uninitialized and xhci times out
+resetting it:
+
+  xhci-hcd xhci-hcd.4.auto: PM: **** DPM device timeout after 15 seconds; 15 seconds until panic ****
+  ...
+  xhci-hcd xhci-hcd.4.auto: PM: failed to restore: error -110
+
+Give dwc3 its own freeze, thaw, poweroff and restore callbacks and take
+the core down and bring it up from scratch in those phases, whatever the
+wakeup setting.
+
+Seen on the Lenovo ThinkPad X13s, where all three controllers are
+wakeup sources.
+---
+ drivers/usb/dwc3/core.c | 73 +++++++++++++++++++++++++++++++++++------
+ 1 file changed, 63 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/usb/dwc3/core.c b/drivers/usb/dwc3/core.c
+index 372737f47..495f4bcc6 100644
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -2539,6 +2539,24 @@ static int dwc3_core_init_for_resume(struct dwc3 *dwc)
+ 	return ret;
+ }
+ 
++/*
++ * A host controller allowed to wake the system keeps its state across system
++ * suspend. Across hibernation it does not: the controller loses power, or the
++ * kernel that loads the image resets it, before the image is restored. Take
++ * the core down at freeze and poweroff and bring it up from scratch at thaw
++ * and restore, whatever the wakeup setting.
++ */
++static bool dwc3_host_needs_full_reinit(struct dwc3 *dwc, pm_message_t msg)
++{
++	if (PMSG_IS_AUTO(msg))
++		return false;
++
++	return !device_may_wakeup(dwc->dev) || dwc->needs_full_reinit ||
++	       (msg.event & (PM_EVENT_FREEZE | PM_EVENT_QUIESCE |
++			     PM_EVENT_HIBERNATE | PM_EVENT_THAW |
++			     PM_EVENT_RESTORE | PM_EVENT_RECOVER));
++}
++
+ static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
+ {
+ 	u32 reg;
+@@ -2569,8 +2587,7 @@ static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
+ 		dwc3_core_exit(dwc);
+ 		break;
+ 	case DWC3_GCTL_PRTCAP_HOST:
+-		if (!PMSG_IS_AUTO(msg) &&
+-		    (!device_may_wakeup(dwc->dev) || dwc->needs_full_reinit)) {
++		if (dwc3_host_needs_full_reinit(dwc, msg)) {
+ 			dwc3_core_exit(dwc);
+ 			break;
+ 		}
+@@ -2633,8 +2650,7 @@ static int dwc3_resume_common(struct dwc3 *dwc, pm_message_t msg)
+ 		dwc3_gadget_resume(dwc);
+ 		break;
+ 	case DWC3_GCTL_PRTCAP_HOST:
+-		if (!PMSG_IS_AUTO(msg) &&
+-		    (!device_may_wakeup(dwc->dev) || dwc->needs_full_reinit)) {
++		if (dwc3_host_needs_full_reinit(dwc, msg)) {
+ 			ret = dwc3_core_init_for_resume(dwc);
+ 			if (ret)
+ 				return ret;
+@@ -2788,12 +2804,12 @@ static int dwc3_plat_runtime_idle(struct device *dev)
+ #endif /* CONFIG_PM */
+ 
+ #ifdef CONFIG_PM_SLEEP
+-int dwc3_pm_suspend(struct dwc3 *dwc)
++static int __dwc3_pm_suspend(struct dwc3 *dwc, pm_message_t msg)
+ {
+ 	struct device *dev = dwc->dev;
+ 	int		ret;
+ 
+-	ret = dwc3_suspend_common(dwc, PMSG_SUSPEND);
++	ret = dwc3_suspend_common(dwc, msg);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -2801,9 +2817,8 @@ int dwc3_pm_suspend(struct dwc3 *dwc)
+ 
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(dwc3_pm_suspend);
+ 
+-int dwc3_pm_resume(struct dwc3 *dwc)
++static int __dwc3_pm_resume(struct dwc3 *dwc, pm_message_t msg)
+ {
+ 	struct device *dev = dwc->dev;
+ 	int		ret = 0;
+@@ -2815,7 +2830,7 @@ int dwc3_pm_resume(struct dwc3 *dwc)
+ 	if (ret)
+ 		goto out;
+ 
+-	ret = dwc3_resume_common(dwc, PMSG_RESUME);
++	ret = dwc3_resume_common(dwc, msg);
+ 	if (ret)
+ 		pm_runtime_set_suspended(dev);
+ 
+@@ -2824,6 +2839,17 @@ int dwc3_pm_resume(struct dwc3 *dwc)
+ 
+ 	return ret;
+ }
++
++int dwc3_pm_suspend(struct dwc3 *dwc)
++{
++	return __dwc3_pm_suspend(dwc, PMSG_SUSPEND);
++}
++EXPORT_SYMBOL_GPL(dwc3_pm_suspend);
++
++int dwc3_pm_resume(struct dwc3 *dwc)
++{
++	return __dwc3_pm_resume(dwc, PMSG_RESUME);
++}
+ EXPORT_SYMBOL_GPL(dwc3_pm_resume);
+ 
+ void dwc3_pm_complete(struct dwc3 *dwc)
+@@ -2866,6 +2892,26 @@ static int dwc3_plat_resume(struct device *dev)
+ 	return dwc3_pm_resume(dev_get_drvdata(dev));
+ }
+ 
++static int dwc3_plat_freeze(struct device *dev)
++{
++	return __dwc3_pm_suspend(dev_get_drvdata(dev), PMSG_FREEZE);
++}
++
++static int dwc3_plat_thaw(struct device *dev)
++{
++	return __dwc3_pm_resume(dev_get_drvdata(dev), PMSG_THAW);
++}
++
++static int dwc3_plat_poweroff(struct device *dev)
++{
++	return __dwc3_pm_suspend(dev_get_drvdata(dev), PMSG_HIBERNATE);
++}
++
++static int dwc3_plat_restore(struct device *dev)
++{
++	return __dwc3_pm_resume(dev_get_drvdata(dev), PMSG_RESTORE);
++}
++
+ static void dwc3_plat_complete(struct device *dev)
+ {
+ 	dwc3_pm_complete(dev_get_drvdata(dev));
+@@ -2881,7 +2927,14 @@ static int dwc3_plat_prepare(struct device *dev)
+ #endif /* CONFIG_PM_SLEEP */
+ 
+ static const struct dev_pm_ops dwc3_dev_pm_ops = {
+-	SET_SYSTEM_SLEEP_PM_OPS(dwc3_plat_suspend, dwc3_plat_resume)
++#ifdef CONFIG_PM_SLEEP
++	.suspend = dwc3_plat_suspend,
++	.resume = dwc3_plat_resume,
++	.freeze = dwc3_plat_freeze,
++	.thaw = dwc3_plat_thaw,
++	.poweroff = dwc3_plat_poweroff,
++	.restore = dwc3_plat_restore,
++#endif
+ 	.complete = dwc3_plat_complete,
+ 	.prepare = dwc3_plat_prepare,
+ 	/*

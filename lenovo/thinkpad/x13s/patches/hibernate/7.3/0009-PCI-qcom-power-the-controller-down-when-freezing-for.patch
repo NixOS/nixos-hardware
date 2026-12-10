@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Wed, 25 Nov 2026 09:36:01 -0500
+Subject: [PATCH 09/36] PCI: qcom: power the controller down when freezing for
+ hibernation
+
+The same noirq callbacks are used for every system sleep transition.
+qcom_pcie_suspend_noirq() leaves a controller powered when a device
+below it cannot go to D3cold, which is the normal case at freeze since
+devices are still in D0, so the hibernation image records the
+controller as running and restore_noirq only touches the interconnect
+paths and the DBI registers.
+
+The image is resumed after a power cycle, by a kernel that may never
+have brought the controller up, or that powered it down while freezing
+its own devices before jumping into the image, for instance because the
+link was down there. On the Lenovo ThinkPad X13s that happens to the
+WWAN controller, and the DBI access then causes a NoC error that resets
+the board.
+
+Add freeze_noirq, which powers the controller down like a suspend on a
+platform that loses power, so that the image always records it as down
+and thaw and restore bring it up from scratch through
+qcom_pcie_resume_noirq().
+---
+ drivers/pci/controller/dwc/pcie-qcom.c | 36 +++++++++++++++++++++++++-
+ 1 file changed, 35 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+index 89a476c37..04320b340 100644
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -2509,8 +2509,42 @@ DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x0302, qcom_fixup_class);
+ DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1000, qcom_fixup_class);
+ DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1001, qcom_fixup_class);
+ 
++/*
++ * A hibernation image is resumed after a power cycle, by a kernel that may
++ * not have brought this controller up, or may have programmed it with its own
++ * configuration. Power the controller down when freezing, even with a device
++ * that cannot go to D3cold below it, so that the image always records it as
++ * down and thaw and restore bring it up again from scratch.
++ */
++static int qcom_pcie_freeze_noirq(struct device *dev)
++{
++	const struct qcom_pcie_cfg *pcie_cfg = of_device_get_match_data(dev);
++	struct qcom_pcie *pcie;
++	bool poweroff;
++	int ret;
++
++	if (pcie_cfg && pcie_cfg->firmware_managed)
++		return 0;
++
++	pcie = dev_get_drvdata(dev);
++	if (!pcie)
++		return 0;
++
++	poweroff = pcie->pci->pp.suspend_poweroff;
++	pcie->pci->pp.suspend_poweroff = true;
++	ret = qcom_pcie_suspend_noirq(dev);
++	pcie->pci->pp.suspend_poweroff = poweroff;
++
++	return ret;
++}
++
+ static const struct dev_pm_ops qcom_pcie_pm_ops = {
+-	NOIRQ_SYSTEM_SLEEP_PM_OPS(qcom_pcie_suspend_noirq, qcom_pcie_resume_noirq)
++	.suspend_noirq = pm_sleep_ptr(qcom_pcie_suspend_noirq),
++	.resume_noirq = pm_sleep_ptr(qcom_pcie_resume_noirq),
++	.freeze_noirq = pm_sleep_ptr(qcom_pcie_freeze_noirq),
++	.thaw_noirq = pm_sleep_ptr(qcom_pcie_resume_noirq),
++	.poweroff_noirq = pm_sleep_ptr(qcom_pcie_suspend_noirq),
++	.restore_noirq = pm_sleep_ptr(qcom_pcie_resume_noirq),
+ };
+ 
+ static struct platform_driver qcom_pcie_driver = {

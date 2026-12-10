@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Wed, 25 Nov 2026 09:36:41 -0500
+Subject: [PATCH 12/36] pinctrl: qcom: sc8280xp: Use the common power
+ management ops
+
+So that the TLMM configuration is restored after hibernation, like on
+x1e80100. sc8280xp boards define no sleep state for the controller's own
+pins, so suspend and resume are unaffected.
+---
+ drivers/pinctrl/qcom/pinctrl-sc8280xp.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/pinctrl/qcom/pinctrl-sc8280xp.c b/drivers/pinctrl/qcom/pinctrl-sc8280xp.c
+index e018bd116..a1b09a77d 100644
+--- a/drivers/pinctrl/qcom/pinctrl-sc8280xp.c
++++ b/drivers/pinctrl/qcom/pinctrl-sc8280xp.c
+@@ -1922,6 +1922,7 @@ static struct platform_driver sc8280xp_pinctrl_driver = {
+ 	.driver = {
+ 		.name = "sc8280xp-tlmm",
+ 		.of_match_table = sc8280xp_pinctrl_of_match,
++		.pm = &msm_pinctrl_dev_pm_ops,
+ 	},
+ 	.probe = sc8280xp_pinctrl_probe,
+ };

@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Tue, 1 Dec 2026 11:09:40 -0500
+Subject: [PATCH 32/36] usb: xhci: do not queue URBs for a device that is not
+ addressed
+
+xhci_urb_enqueue() dereferences the root hub port of the device's slot,
+which xhci_setup_addressable_virt_dev() only sets up when the device is
+addressed. A slot left behind by a failed reset has none.
+
+That happens when restoring from hibernation, which loses the host
+controller state and resets every device: on a Lenovo ThinkPad X13s,
+devices behind a USB-C dock hub can fail to reset (usb_dev_restore()
+returns -ENOTCONN), and a deferred probe of the r8152 config selector
+on one of them then submits a control URB before the hub thread
+disconnects it:
+
+  Unable to handle kernel NULL pointer dereference at virtual address 0000000000000020
+  pc : xhci_urb_enqueue+0x198/0x3d0
+  ...
+   usb_start_wait_urb+0x80/0x1e0
+   __rtl_get_hw_ver+0xd4/0x308 [r8152]
+   rtl8152_cfgselector_choose_configuration+0x20/0xa0 [r8152]
+
+The oops happens with xhci->lock held and interrupts off, and the
+system ends in a hard lockup.
+
+Fail such URBs with -ENODEV, like those for a port whose link is
+inactive.
+---
+ drivers/usb/host/xhci.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/drivers/usb/host/xhci.c b/drivers/usb/host/xhci.c
+index 28bfe5fd0..2e3161420 100644
+--- a/drivers/usb/host/xhci.c
++++ b/drivers/usb/host/xhci.c
+@@ -1665,6 +1665,17 @@ static int xhci_urb_enqueue(struct usb_hcd *hcd, struct urb *urb, gfp_t mem_flag
+ 		goto free_priv;
+ 	}
+ 
++	/*
++	 * The root hub port is only known once the device has been addressed;
++	 * a slot left behind by a failed reset (e.g. of a device that was gone
++	 * when resuming) has none, and the device is about to be disconnected.
++	 */
++	if (!xhci->devs[slot_id]->rhub_port) {
++		xhci_dbg(xhci, "Can't queue urb, device not addressed\n");
++		ret = -ENODEV;
++		goto free_priv;
++	}
++
+ 	if (xhci->devs[slot_id]->rhub_port->link_inactive) {
+ 		xhci_dbg(xhci, "Can't queue urb, port error, link inactive\n");
+ 		ret = -ENODEV;

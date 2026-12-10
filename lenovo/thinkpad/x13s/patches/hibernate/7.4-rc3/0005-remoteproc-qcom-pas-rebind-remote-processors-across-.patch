@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Wed, 25 Nov 2026 04:31:29 -0500
+Subject: [PATCH 05/35] remoteproc: qcom: pas: rebind remote processors across
+ hibernation
+
+Hibernation powers the whole system off. When the hibernated kernel is
+restored, the remote processors it had booted are no longer running,
+and the boot kernel, which may not even have probed them, does not start
+them again. The restored kernel still considers them running, so every
+GLINK/QMI client times out: on the Lenovo ThinkPad X13s battery
+reporting, USB Type-C and audio are dead after resume.
+
+Merely stopping the remote processors before hibernation and starting
+them afterwards is not enough. Some of their consumers, such as the
+LPASS macros that use clocks provided by the ADSP, are linked by
+fw_devlink to the remoteproc device, since the actual providers are only
+created while the remote processor runs. They stay bound to resources
+that disappear when it stops, and touching LPASS afterwards resets the
+board.
+
+Unbind every running remote processor from a PM notifier before the
+image is created, while user space is still running, so that the driver
+core unbinds those consumers too, and bind them again once hibernation
+is over. Suspend to RAM is not affected.
+---
+ drivers/remoteproc/qcom_q6v5_pas.c | 98 +++++++++++++++++++++++++++++-
+ 1 file changed, 97 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_pas.c
+index e7dfad27e..2be613da3 100644
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -30,6 +30,7 @@
+ #include <linux/soc/qcom/qmi_tmd.h>
+ #include <linux/soc/qcom/smem.h>
+ #include <linux/soc/qcom/smem_state.h>
++#include <linux/suspend.h>
+ #include <dt-bindings/power/qcom,rpmhpd.h>
+ #include <dt-bindings/thermal/qcom,pas.h>
+ 
+@@ -2088,6 +2089,101 @@ static struct platform_driver qcom_pas_driver = {
+ 	},
+ };
+ 
+-module_platform_driver(qcom_pas_driver);
++/*
++ * Hibernation powers the whole system off, so a remote processor that was
++ * running is not running any more when the hibernated kernel is restored,
++ * and the boot kernel does not start it again. Unbind every running remote
++ * processor before the image is created, while user space is still running,
++ * and bind it again once hibernation is over.
++ *
++ * Unbinding the device rather than just stopping the remote processor also
++ * unbinds its consumers: devices that use resources provided by the remote
++ * processor (e.g. the LPASS macros using clocks provided by the ADSP) are
++ * linked to the remoteproc device, as the providers only exist while it runs.
++ * Stopping the remote processor alone would leave them holding stale
++ * resources.
++ */
++struct qcom_pas_hibernate_dev {
++	struct list_head node;
++	struct device *dev;
++};
++
++static LIST_HEAD(qcom_pas_hibernate_devs);
++
++static int qcom_pas_hibernate_collect(struct device *dev, void *data)
++{
++	struct qcom_pas *pas = dev_get_drvdata(dev);
++	struct qcom_pas_hibernate_dev *hdev;
++
++	if (!pas || pas->rproc->state != RPROC_RUNNING)
++		return 0;
++
++	hdev = kzalloc(sizeof(*hdev), GFP_KERNEL);
++	if (!hdev)
++		return -ENOMEM;
++
++	hdev->dev = get_device(dev);
++	list_add_tail(&hdev->node, &qcom_pas_hibernate_devs);
++
++	return 0;
++}
++
++static int qcom_pas_pm_notify(struct notifier_block *nb, unsigned long action,
++			      void *data)
++{
++	struct qcom_pas_hibernate_dev *hdev, *tmp;
++	int ret;
++
++	switch (action) {
++	case PM_HIBERNATION_PREPARE:
++		ret = driver_for_each_device(&qcom_pas_driver.driver, NULL, NULL,
++					     qcom_pas_hibernate_collect);
++		if (ret)
++			pr_warn("qcom_q6v5_pas: not all remote processors will be stopped for hibernation: %d\n",
++				ret);
++
++		list_for_each_entry(hdev, &qcom_pas_hibernate_devs, node)
++			device_release_driver(hdev->dev);
++		break;
++	case PM_POST_HIBERNATION:
++		list_for_each_entry_safe(hdev, tmp, &qcom_pas_hibernate_devs, node) {
++			ret = device_attach(hdev->dev);
++			if (ret < 0)
++				dev_err(hdev->dev, "failed to bind after hibernation: %d\n", ret);
++
++			list_del(&hdev->node);
++			put_device(hdev->dev);
++			kfree(hdev);
++		}
++		break;
++	}
++
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block qcom_pas_pm_nb = {
++	.notifier_call = qcom_pas_pm_notify,
++};
++
++static int __init qcom_pas_init(void)
++{
++	int ret;
++
++	ret = platform_driver_register(&qcom_pas_driver);
++	if (ret)
++		return ret;
++
++	register_pm_notifier(&qcom_pas_pm_nb);
++
++	return 0;
++}
++module_init(qcom_pas_init);
++
++static void __exit qcom_pas_exit(void)
++{
++	unregister_pm_notifier(&qcom_pas_pm_nb);
++	platform_driver_unregister(&qcom_pas_driver);
++}
++module_exit(qcom_pas_exit);
+ MODULE_DESCRIPTION("Qualcomm Peripheral Authentication Service remoteproc driver");
+ MODULE_LICENSE("GPL v2");
