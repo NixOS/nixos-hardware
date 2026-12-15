@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Tue, 1 Dec 2026 15:41:38 -0500
+Subject: [PATCH 33/35] PCI: hotplug: Export pci_hp_ignore_link_change() and
+ pci_hp_unignore_link_change()
+
+The kernel-doc of both says that they may be called from Endpoint
+drivers, but they are not exported, so only built-in code can use them.
+
+Export them so that a modular Endpoint driver can mark a section in
+which its device causes link changes, such as the MHI PCI driver, which
+recovers a modem that boots from scratch after a restore from
+hibernation.
+---
+ drivers/pci/hotplug/pci_hotplug_core.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/pci/hotplug/pci_hotplug_core.c b/drivers/pci/hotplug/pci_hotplug_core.c
+index fadcf98a8..139bd1ef6 100644
+--- a/drivers/pci/hotplug/pci_hotplug_core.c
++++ b/drivers/pci/hotplug/pci_hotplug_core.c
+@@ -512,6 +512,7 @@ void pci_hp_ignore_link_change(struct pci_dev *pdev)
+ 	set_bit(PCI_LINK_CHANGING, &pdev->priv_flags);
+ 	smp_mb__after_atomic(); /* pairs with implied barrier of wait_event() */
+ }
++EXPORT_SYMBOL_GPL(pci_hp_ignore_link_change);
+ 
+ /**
+  * pci_hp_unignore_link_change - end code section causing spurious link changes
+@@ -527,6 +528,7 @@ void pci_hp_unignore_link_change(struct pci_dev *pdev)
+ 	clear_bit(PCI_LINK_CHANGING, &pdev->priv_flags);
+ 	wake_up_all(&pci_hp_link_change_wq);
+ }
++EXPORT_SYMBOL_GPL(pci_hp_unignore_link_change);
+ 
+ /**
+  * pci_hp_spurious_link_change - check for spurious link changes

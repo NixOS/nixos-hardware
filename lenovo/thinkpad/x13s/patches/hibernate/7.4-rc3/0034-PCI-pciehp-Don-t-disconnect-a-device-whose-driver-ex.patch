@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Tue, 1 Dec 2026 16:29:32 -0500
+Subject: [PATCH 34/35] PCI: pciehp: Don't disconnect a device whose driver
+ expects link changes on resume
+
+pciehp_resume_noirq() marks the devices below the port disconnected
+when the device in the slot does not look like the one that was there
+before the system went to sleep. From then on the PCI core answers
+every config access to those devices with ~0 without touching the
+hardware.
+
+A device that is booting again when the system resumes, as after a
+restore from hibernation, which comes with a power cycle and a fresh
+initialization of the host controller, may not answer yet or may still
+report a boot-stage identity. Its driver can say so with
+pci_hp_ignore_link_change(), but pciehp_resume_noirq() does not check
+for that and disconnects the device anyway. The driver then sees ~0
+until it gives up, and the hotplug driver removes the device and
+enumerates it again, if it is ready by then. On a Lenovo ThinkPad X13s
+the Foxconn T99W175 behind the WWAN port takes about 20 seconds to come
+back this way, with its link up the whole time:
+
+  mhi-pci-generic 0004:01:00.0: device recovery started
+  ...
+  mhi-pci-generic 0004:01:00.0: Recovery failed: -11
+  pcieport 0004:00:00.0: pciehp: Slot(0): Link Down/Up ignored
+  pcieport 0004:00:00.0: pciehp: Slot(0): Card not present
+  pcieport 0004:00:00.0: pciehp: Slot(0): Link Up
+
+While link changes are expected on the port, leave the device alone and
+synthesize a Data Link Layer State Changed event instead. The IRQ thread
+waits for the end of that section and then checks the link and the
+identity of the device again, so a device that was really replaced is
+still handled as such.
+---
+ drivers/pci/hotplug/pciehp_core.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/drivers/pci/hotplug/pciehp_core.c b/drivers/pci/hotplug/pciehp_core.c
+index a25fbd995..92f0207d4 100644
+--- a/drivers/pci/hotplug/pciehp_core.c
++++ b/drivers/pci/hotplug/pciehp_core.c
+@@ -304,6 +304,20 @@ static int pciehp_resume_noirq(struct pcie_device *dev)
+ 		 * and synthesize a Presence Detect Changed event.
+ 		 */
+ 		if (pciehp_device_replaced(ctrl)) {
++			/*
++			 * A driver may expect link changes because its device
++			 * is booting again, as after a restore from hibernation,
++			 * and may not answer or still report a boot-stage
++			 * identity. Leave the device alone and have the IRQ
++			 * thread check again once that is over.
++			 */
++			if (test_bit(PCI_LINK_CHANGING,
++				     &ctrl->pcie->port->priv_flags)) {
++				ctrl_dbg(ctrl, "device not ready, check deferred\n");
++				pciehp_request(ctrl, PCI_EXP_SLTSTA_DLLSC);
++				return 0;
++			}
++
+ 			ctrl_dbg(ctrl, "device replaced during system sleep\n");
+ 			pci_walk_bus(ctrl->pcie->port->subordinate,
+ 				     pci_dev_set_disconnected, NULL);

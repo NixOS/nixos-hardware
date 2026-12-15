@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Mon, 23 Nov 2026 22:54:57 -0500
+Subject: [PATCH 01/35] PM: sleep: don't arm wake IRQs while quiescing for a
+ hibernation restore
+
+dpm_suspend_noirq() arms every dedicated wake IRQ for every transition,
+including PMSG_QUIESCE, which the restore kernel uses to quiesce devices
+before it jumps to the hibernation image. A wake IRQ that fires then sets
+a pending wakeup, freeze_secondary_cpus() aborts, and the restore fails
+with -EBUSY. The kernel then boots normally and the image is lost.
+
+Since PCIe WAKE# GPIOs are set up as dedicated wake IRQs of the Root
+Ports (pci_configure_wake_irq()), this happens whenever an endpoint
+asserts WAKE# while the restore kernel quiesces, for instance a WLAN chip
+that is still booting its firmware. On a ThinkPad X13s every resume from
+hibernation failed this way:
+
+  PM: Image successfully loaded
+  PM: Triggering wakeup from IRQ 204
+  Wakeup pending. Abort CPU freeze
+  PM: hibernation: Failed to load image, recovering.
+  PM: hibernation: resume failed (-16)
+
+with IRQ 204 being "msmgpio 139 Level 0006:00:00.0:wakeup", the WAKE#
+of the Wi-Fi Root Port.
+
+A wakeup has no meaning during the restore. Don't arm the dedicated wake
+IRQs for PM_EVENT_QUIESCE, and only disarm in dpm_resume_noirq() what
+dpm_suspend_noirq() armed, so the failure path stays balanced.
+---
+ drivers/base/power/main.c | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/base/power/main.c b/drivers/base/power/main.c
+index 88a31e09e..b0771bba1 100644
+--- a/drivers/base/power/main.c
++++ b/drivers/base/power/main.c
+@@ -64,6 +64,8 @@ static LIST_HEAD(dpm_noirq_list);
+ 
+ static DEFINE_MUTEX(dpm_list_mtx);
+ static pm_message_t pm_transition;
++/* Whether dpm_suspend_noirq() armed the dedicated wake IRQs. */
++static bool wake_irqs_armed;
+ 
+ static DEFINE_MUTEX(async_wip_mtx);
+ static int async_error;
+@@ -956,7 +958,10 @@ void dpm_resume_noirq(pm_message_t state)
+ 	dpm_noirq_resume_devices(state);
+ 
+ 	resume_device_irqs();
+-	device_wakeup_disarm_wake_irqs();
++	if (wake_irqs_armed) {
++		device_wakeup_disarm_wake_irqs();
++		wake_irqs_armed = false;
++	}
+ }
+ 
+ static void async_resume_early(void *data, async_cookie_t cookie);
+@@ -1680,7 +1685,16 @@ int dpm_suspend_noirq(pm_message_t state)
+ {
+ 	int ret;
+ 
+-	device_wakeup_arm_wake_irqs();
++	/*
++	 * A wakeup makes no sense while the restore kernel quiesces devices
++	 * before jumping to the hibernation image: a pending one aborts the
++	 * restore in freeze_secondary_cpus() and the image is lost. Leave the
++	 * dedicated wake IRQs alone for PM_EVENT_QUIESCE.
++	 */
++	if (state.event != PM_EVENT_QUIESCE) {
++		device_wakeup_arm_wake_irqs();
++		wake_irqs_armed = true;
++	}
+ 	suspend_device_irqs();
+ 
+ 	ret = dpm_noirq_suspend_devices(state);

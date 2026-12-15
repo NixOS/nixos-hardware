@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Wed, 25 Nov 2026 05:03:21 -0500
+Subject: [PATCH 07/35] soundwire: qcom: disable runtime PM when the controller
+ is removed
+
+Runtime PM is enabled in probe but never disabled, so after the driver
+unbinds the device keeps runtime PM enabled and marked suspended. When
+it is probed again, sdw_bus_master_add() registers the master device,
+the driver core runtime resumes its parent, and swrm_runtime_resume()
+runs before the bus is set up, crashing in sdw_bus_exit_clk_stop() on
+the uninitialised slave list.
+
+This happens whenever the controller is unbound and bound again, for
+instance along with the ADSP that provides its clocks.
+
+Disable runtime PM in remove, after the bus has been deleted, and only
+release the interface clock if runtime suspend has not already done so.
+---
+ drivers/soundwire/qcom.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index a42db903f..88123a29c 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -1786,7 +1786,14 @@ static void qcom_swrm_remove(struct platform_device *pdev)
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(&pdev->dev);
+ 
+ 	sdw_bus_master_delete(&ctrl->bus);
+-	clk_disable_unprepare(ctrl->hclk);
++
++	pm_runtime_disable(&pdev->dev);
++	pm_runtime_dont_use_autosuspend(&pdev->dev);
++
++	/* runtime suspend has already disabled it */
++	if (!pm_runtime_status_suspended(&pdev->dev))
++		clk_disable_unprepare(ctrl->hclk);
++	pm_runtime_set_suspended(&pdev->dev);
+ }
+ 
+ static int __maybe_unused swrm_runtime_resume(struct device *dev)
