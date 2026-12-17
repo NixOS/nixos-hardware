@@ -200,6 +200,22 @@ To enable the headphone jack on Raspberry Pi 2, 3, or 4:
 The audio module loads the [`snd_bcm2835` kernel module](https://github.com/raspberrypi/linux/blob/rpi-6.18.y/drivers/staging/vc04_services/bcm2835-audio/bcm2835.c) to enable headphone audio.
 If you use PulseAudio, the module also provides a default configuration to avoid audio glitches.
 
+## Fake Kernel Mode Setting (FKMS)
+
+By default, the board profiles use Kernel Mode Setting (KMS), where the *kernel* sets the display mode.
+With Fake Kernel Mode Setting (FKMS), the *firmware* sets the display mode.
+To enable FKMS on Pi 2, 3, or 4:
+
+```nix
+{
+  hardware.raspberry-pi.fkms-3d.enable = true;
+}
+```
+
+On a running system, also enable [firmware installation](#firmware-install).
+Remove any manually configured KMS overlays that match the same board, such as `vc4-kms-v3d` or `vc4-kms-v3d-pi4`.
+Pi 5 does not support FKMS.
+
 ## Current limits
 
 - No bootloader module: There's no `boot.loader.raspberry-pi` here.
