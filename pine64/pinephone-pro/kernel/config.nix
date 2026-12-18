@@ -131,4 +131,9 @@ with (lib.kernel.whenHelpers version);
   DRM_AMD_ISP = lib.mkForce unset;
   DRM_NOUVEAU_GSP_DEFAULT = lib.mkForce unset;
   NOVA_CORE = lib.mkForce unset;
+
+  # `DEBUG_INFO_BTF` in this kernel is broken with NixOS 26.11.
+  DEBUG_INFO_BTF = lib.mkForce no;
+  NET_SCH_BPF = lib.mkForce unset;
+  SCHED_CLASS_EXT = lib.mkForce unset;
 }
