@@ -24,8 +24,8 @@ let
         hash = "sha256-PC9E72rMAhp61ETZoubsHvSI/wk2h5PQAEpggPadYh4=";
       };
       stable-kernel = {
-        version = "7.3.1";
-        hash = "sha256-+llarZNzT4KcljwqkO98NnMiT9f9rntJQG45fN4t4jE=";
+        version = "7.3.9";
+        hash = "sha256-C042r/po3P6F/uRXXhdgBg+/XUexeU1j+VCcGl3MNK4=";
       };
 
     in
@@ -42,8 +42,8 @@ let
   linux-surface = pkgs.fetchFromGitHub {
     owner = "linux-surface";
     repo = "linux-surface";
-    rev = "668a0208b4a713641f7f04a73631008b1f522257";
-    hash = "sha256-RnlQMpIPTE+QbFlMMwq5Qj95tlVkyRkR8WqaPlivMXM=";
+    rev = "f08159aa07d6eb2675a8224dbc4b9d35944c4ea9";
+    hash = "sha256-wYEk8EwOcE5pv7dgjnPVBjwLCKWmxHiLnFlz3gjTYPc=";
   };
 
   # Fetch and build the kernel
