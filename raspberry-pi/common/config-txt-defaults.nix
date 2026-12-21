@@ -5,7 +5,7 @@
 #
 # Reference: https://www.raspberrypi.com/documentation/computers/config_txt.html
 
-{ lib, ... }:
+{ config, lib, ... }:
 
 {
   hardware.raspberry-pi.configtxt = {
@@ -37,7 +37,11 @@
     };
 
     deviceTreeOverlays = {
-      all = lib.mkDefault [ { vc4-kms-v3d = { }; } ];
+      all = lib.mkDefault (
+        # Follow raspi-config's example: disable vc4-kms-v3d when enabling vc4-fkms-v3d.
+        # https://github.com/RPi-Distro/raspi-config/blob/de70c08c7629b2370d683193a62587ca30051e36/raspi-config#L1790-L1795
+        lib.optional (!config.hardware.raspberry-pi.fkms-3d.enable) { vc4-kms-v3d = { }; }
+      );
       cm5 = lib.mkDefault [ { dwc2.dr_mode = "host"; } ];
     };
   };
