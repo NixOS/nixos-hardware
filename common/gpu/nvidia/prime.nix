@@ -8,6 +8,9 @@
   };
 
   config = {
+    services.switcherooControl.enable = lib.mkIf config.hardware.nvidia.prime.offload.enable (
+      lib.mkDefault true
+    );
 
     hardware.nvidia.prime = {
       offload = {
