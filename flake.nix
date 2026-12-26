@@ -107,6 +107,7 @@
           asus-zephyrus-gu605my = import ./asus/zephyrus/gu605my;
           bananapi-bpi-sm10 = import ./bananapi/bpi-sm10;
           beagleboard-pocketbeagle = import ./beagleboard/pocketbeagle;
+          bosgame-m5 = import ./bosgame/m5;
           chuwi-minibook-x = import ./chuwi/minibook-x;
           deciso-dec = import ./deciso/dec;
           dell-e7240 = deprecated "1326" "dell-e7240" (import ./dell/e7240);
@@ -468,6 +469,7 @@
           common-cpu-amd-pstate = import ./common/cpu/amd/pstate.nix;
           common-cpu-amd-zenpower = import ./common/cpu/amd/zenpower.nix;
           common-cpu-amd-raphael-igpu = import ./common/cpu/amd/raphael/igpu.nix;
+          common-cpu-amd-strix-halo = import ./common/cpu/amd/strix-halo;
           common-cpu-intel = import ./common/cpu/intel;
           common-gpu-intel-comet-lake = deprecated "992" "common-gpu-intel-comet-lake" (
             import ./common/gpu/intel/comet-lake
