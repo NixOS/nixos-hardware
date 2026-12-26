@@ -6,7 +6,7 @@ This is a configuration for [Linglong Nova Studio (玲珑星核)](https://www.fi
 
 import `<nixos-hardware/linglong/nova-studio>` (using configurations), or add `nixos-hardware.nixosModules.linglong-nova-studio` in modules (using Flakes).
 
-This configuration will force to use Linux kernel that >= 6.14, otherwise it will be updated to the latest version. This part follows [Framework Desktop](../../framework/desktop/amd-ai-max-300-series), which is also a desktop computer using Ryzen AI Max 300 series processor.
+This configuration uses the shared [Strix Halo profile](../../common/cpu/amd/strix-halo), which selects `linuxPackages_latest` when nixpkgs' default kernel is older than 6.18.4.
 
 ## OpenCL and ROCm support
 
