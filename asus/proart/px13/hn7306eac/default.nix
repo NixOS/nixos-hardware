@@ -8,6 +8,7 @@
 {
   imports = [
     ../default.nix
+    ../../../../common/cpu/amd/strix-halo
     # no effect at Linux 7.2 as patches are merged
     ./tas2783-kernel-patches.nix
   ];

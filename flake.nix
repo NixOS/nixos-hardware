@@ -468,6 +468,7 @@
           common-cpu-amd-pstate = import ./common/cpu/amd/pstate.nix;
           common-cpu-amd-zenpower = import ./common/cpu/amd/zenpower.nix;
           common-cpu-amd-raphael-igpu = import ./common/cpu/amd/raphael/igpu.nix;
+          common-cpu-amd-strix-halo = import ./common/cpu/amd/strix-halo;
           common-cpu-intel = import ./common/cpu/intel;
           common-gpu-intel-comet-lake = deprecated "992" "common-gpu-intel-comet-lake" (
             import ./common/gpu/intel/comet-lake

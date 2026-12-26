@@ -1,14 +1,12 @@
 {
-  config,
   lib,
   pkgs,
   ...
 }:
+
 {
   imports = [
-    ../../../common/cpu/amd
-    ../../../common/cpu/amd/pstate.nix
-    ../../../common/gpu/amd
+    ../../../common/cpu/amd/strix-halo
     ../../../common/pc/ssd
     ../../framework-tool.nix
   ];
