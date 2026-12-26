@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Mon, 30 Nov 2026 23:18:20 -0500
+Subject: [PATCH 27/36] pmdomain: core: call the requested noirq callback when
+ resuming
+
+genpd_finish_resume() is handed the generic callback to run for the
+system sleep phase at hand: pm_generic_resume_noirq() on resume,
+pm_generic_thaw_noirq() on thaw and pm_generic_restore_noirq() on
+restore from hibernation. It only uses it for devices on an active
+wakeup path, and otherwise always calls pm_generic_resume_noirq().
+
+So for any device in a generic PM domain the driver's thaw_noirq() and
+restore_noirq() callbacks never run; its resume_noirq() runs in their
+place, or nothing does. A driver that reinitializes the hardware in
+restore_noirq() because the kernel that loaded the image left it in
+another state has that code skipped. On the Lenovo ThinkPad X13s the
+PCIe controllers are then left as the boot kernel programmed them, and
+the restore hangs in the noirq restore of a root port.
+
+Call the callback that was asked for.
+---
+ drivers/pmdomain/core.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/pmdomain/core.c b/drivers/pmdomain/core.c
+index 052ec478d..73c9d1481 100644
+--- a/drivers/pmdomain/core.c
++++ b/drivers/pmdomain/core.c
+@@ -1625,7 +1625,7 @@ static int genpd_finish_resume(struct device *dev,
+ 			return ret;
+ 	}
+ 
+-	return pm_generic_resume_noirq(dev);
++	return resume_noirq(dev);
+ }
+ 
+ /**

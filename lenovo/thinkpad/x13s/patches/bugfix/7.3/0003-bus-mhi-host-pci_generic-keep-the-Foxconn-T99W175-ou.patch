@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Mon, 23 Nov 2026 21:53:26 -0500
+Subject: [PATCH 3/3] bus: mhi: host: pci_generic: keep the Foxconn T99W175 out
+ of D3cold
+
+Since hotplug-capable Root Ports may enter D3 on non-x86 platforms, the
+host bridge of a suspended T99W175 can take its D3cold path and switch
+off the modem's slot supply. On resume the modem cold boots, and while it
+is still in its boot stage it reports a different identity (105b:e0c1,
+class ff0000 instead of 105b:e0c3, class 0d4000). pciehp_resume_noirq()
+compares that against the cached device, concludes the card was
+replaced, unbinds mhi-pci-generic and enumerates a device that no driver
+claims. The modem reaches mission mode as e0c3 a few seconds later, but
+nothing rescans it, so it is gone until reboot:
+
+  WARNING: drivers/pci/pci.c:2256 at pci_disable_device+0xfc/0x110, CPU#1: irq/203-pciehp/253
+  pcieport 0004:00:00.0: pciehp: Slot(0-1): Link Up
+  pci 0004:01:00.0: [105b:e0c1] type 00 class 0xff0000 PCIe Endpoint
+
+The MHI suspend path puts the device in M3 and expects it to keep power;
+recovery after power loss cannot help once the hotplug driver has torn
+the device down. Disable D3cold for the T99W175, so that its Root Port
+stays in D0 and the controller keeps the slot powered across suspend, as
+it did before Root Ports could enter D3.
+
+Seen on a ThinkPad X13s (sc8280xp).
+---
+ drivers/bus/mhi/host/pci_generic.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
+index ca9ef4aaa..235019dcb 100644
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -47,6 +47,9 @@
+  *		   of inband wake support (such as sdx24)
+  * @no_m3: M3 not supported
+  * @reset_on_remove: Set true for devices that require SoC during driver removal
++ * @no_d3cold: Keep power across suspend. Set for devices that re-enumerate with
++ *	       a boot-stage identity after a power loss, which hotplug-capable
++ *	       ports treat as a replaced device
+  */
+ struct mhi_pci_dev_info {
+ 	const struct mhi_controller_config *config;
+@@ -62,6 +65,7 @@ struct mhi_pci_dev_info {
+ 	bool sideband_wake;
+ 	bool no_m3;
+ 	bool reset_on_remove;
++	bool no_d3cold;
+ };
+ 
+ #define MHI_CHANNEL_CONFIG_UL(ch_num, ch_name, el_count, ev_ring) \
+@@ -591,6 +595,7 @@ static const struct mhi_pci_dev_info mhi_foxconn_t99w175_info = {
+ 	.dma_data_width = 32,
+ 	.mru_default = 32768,
+ 	.sideband_wake = false,
++	.no_d3cold = true,
+ };
+ 
+ static const struct mhi_pci_dev_info mhi_foxconn_dw5930e_info = {
+@@ -1432,6 +1437,9 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	if (!pdev->is_virtfn)
+ 		mhi_pdev->reset_on_remove = info->reset_on_remove;
+ 
++	if (info->no_d3cold)
++		pci_d3cold_disable(pdev);
++
+ 	if (info->edl_trigger)
+ 		mhi_cntrl->edl_trigger = mhi_pci_generic_edl_trigger;
+ 

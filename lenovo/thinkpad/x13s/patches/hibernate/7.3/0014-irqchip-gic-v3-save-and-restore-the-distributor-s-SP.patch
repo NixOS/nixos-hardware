@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Wed, 25 Nov 2026 23:54:50 -0500
+Subject: [PATCH 14/36] irqchip/gic-v3: save and restore the distributor's SPI
+ configuration
+
+The distributor loses its configuration when the system is powered off.
+After a resume from hibernation it holds whatever the kernel that loaded
+the image programmed. An SPI that kernel never requested, for instance
+one of a driver it did not load, stays disabled, while the restored
+kernel believes it is enabled and never writes it again. A chained
+handler is only set up once, so everything behind it goes quiet.
+
+On the Lenovo ThinkPad X13s the kernel that loads the image does not
+load the display driver, the display subsystem's SPI stays disabled
+after the resume, and every DP AUX transfer and DPU frame waits for an
+interrupt that never comes.
+
+Save the group, enable, configuration, priority and routing of the SPIs
+when suspending and write them back when resuming, as the GICv2 driver
+does for the distributor. Extended SPIs are not handled yet.
+---
+ drivers/irqchip/irq-gic-v3.c | 96 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 96 insertions(+)
+
+diff --git a/drivers/irqchip/irq-gic-v3.c b/drivers/irqchip/irq-gic-v3.c
+index 6e1fa5b24..cb3af7be1 100644
+--- a/drivers/irqchip/irq-gic-v3.c
++++ b/drivers/irqchip/irq-gic-v3.c
+@@ -20,6 +20,7 @@
+ #include <linux/percpu.h>
+ #include <linux/refcount.h>
+ #include <linux/slab.h>
++#include <linux/syscore_ops.h>
+ #include <linux/iopoll.h>
+ 
+ #include <linux/irqchip.h>
+@@ -1504,6 +1505,100 @@ static void gic_cpu_pm_init(void)
+ static inline void gic_cpu_pm_init(void) { }
+ #endif /* CONFIG_CPU_PM */
+ 
++#ifdef CONFIG_PM_SLEEP
++/*
++ * The distributor loses its configuration when the system is powered off.
++ * After a resume from hibernation it holds whatever the kernel that loaded
++ * the image programmed: an SPI that kernel never requested stays disabled,
++ * while the restored kernel believes it is enabled and never writes it again
++ * (a chained handler, for instance, is only set up once). Save the SPI
++ * configuration on the way down and write it back on the way up.
++ */
++static struct {
++	u32 *group;
++	u32 *enable;
++	u32 *cfg;
++	u32 *prio;
++	u64 *router;
++} gic_dist_ctx;
++
++static int gic_dist_syscore_suspend(void *data)
++{
++	void __iomem *base = gic_data.dist_base;
++	unsigned int i;
++
++	for (i = 32; i < GIC_LINE_NR; i += 32) {
++		gic_dist_ctx.group[i / 32] = readl_relaxed(base + GICD_IGROUPR + i / 8);
++		gic_dist_ctx.enable[i / 32] = readl_relaxed(base + GICD_ISENABLER + i / 8);
++	}
++	for (i = 32; i < GIC_LINE_NR; i += 16)
++		gic_dist_ctx.cfg[i / 16] = readl_relaxed(base + GICD_ICFGR + i / 4);
++	for (i = 32; i < GIC_LINE_NR; i += 4)
++		gic_dist_ctx.prio[i / 4] = readl_relaxed(base + GICD_IPRIORITYR + i);
++	for (i = 32; i < GIC_LINE_NR; i++)
++		gic_dist_ctx.router[i] = readq_relaxed(base + GICD_IROUTER + i * 8);
++
++	return 0;
++}
++
++static void gic_dist_syscore_resume(void *data)
++{
++	void __iomem *base = gic_data.dist_base;
++	unsigned int i;
++
++	for (i = 32; i < GIC_LINE_NR; i += 32)
++		writel_relaxed(GENMASK(31, 0), base + GICD_ICENABLER + i / 8);
++	gic_dist_wait_for_rwp();
++
++	for (i = 32; i < GIC_LINE_NR; i += 32)
++		writel_relaxed(gic_dist_ctx.group[i / 32], base + GICD_IGROUPR + i / 8);
++	for (i = 32; i < GIC_LINE_NR; i += 16)
++		writel_relaxed(gic_dist_ctx.cfg[i / 16], base + GICD_ICFGR + i / 4);
++	for (i = 32; i < GIC_LINE_NR; i += 4)
++		writel_relaxed(gic_dist_ctx.prio[i / 4], base + GICD_IPRIORITYR + i);
++	for (i = 32; i < GIC_LINE_NR; i++)
++		gic_write_irouter(gic_dist_ctx.router[i], base + GICD_IROUTER + i * 8);
++
++	for (i = 32; i < GIC_LINE_NR; i += 32)
++		writel_relaxed(gic_dist_ctx.enable[i / 32], base + GICD_ISENABLER + i / 8);
++	gic_dist_wait_for_rwp();
++}
++
++static const struct syscore_ops gic_dist_syscore_ops = {
++	.suspend = gic_dist_syscore_suspend,
++	.resume = gic_dist_syscore_resume,
++};
++
++static struct syscore gic_dist_syscore = {
++	.ops = &gic_dist_syscore_ops,
++};
++
++static void __init gic_dist_pm_init(void)
++{
++	unsigned int nr = GIC_LINE_NR;
++
++	gic_dist_ctx.group = kcalloc(DIV_ROUND_UP(nr, 32), sizeof(u32), GFP_KERNEL);
++	gic_dist_ctx.enable = kcalloc(DIV_ROUND_UP(nr, 32), sizeof(u32), GFP_KERNEL);
++	gic_dist_ctx.cfg = kcalloc(DIV_ROUND_UP(nr, 16), sizeof(u32), GFP_KERNEL);
++	gic_dist_ctx.prio = kcalloc(DIV_ROUND_UP(nr, 4), sizeof(u32), GFP_KERNEL);
++	gic_dist_ctx.router = kcalloc(nr, sizeof(u64), GFP_KERNEL);
++	if (!gic_dist_ctx.group || !gic_dist_ctx.enable || !gic_dist_ctx.cfg ||
++	    !gic_dist_ctx.prio || !gic_dist_ctx.router) {
++		kfree(gic_dist_ctx.group);
++		kfree(gic_dist_ctx.enable);
++		kfree(gic_dist_ctx.cfg);
++		kfree(gic_dist_ctx.prio);
++		kfree(gic_dist_ctx.router);
++		pr_warn("Distributor state will not survive hibernation\n");
++		return;
++	}
++
++	register_syscore(&gic_dist_syscore);
++}
++#else
++static inline void gic_dist_pm_init(void) { }
++#endif /* CONFIG_PM_SLEEP */
++
+ static struct irq_chip gic_chip = {
+ 	.name			= "GICv3",
+ 	.irq_mask		= gic_mask_irq,
+@@ -2050,6 +2145,7 @@ static int __init gic_init_bases(phys_addr_t dist_phys_base,
+ 	gic_enable_nmi_support();
+ 	gic_smp_init();
+ 	gic_cpu_pm_init();
++	gic_dist_pm_init();
+ 
+ 	if (gic_dist_supports_lpis()) {
+ 		its_init(handle, &gic_data.rdists, gic_data.domain, dist_prio_irq);

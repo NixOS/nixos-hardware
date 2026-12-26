@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Mon, 30 Nov 2026 12:01:52 -0500
+Subject: [PATCH 21/35] irqchip/gic-v3-its: take the LPI tables from a fixed
+ reserved region
+
+Once LPIs are enabled on a redistributor, it is implementation defined
+whether they can be disabled again, and on the GIC-600 of the Lenovo
+ThinkPad X13s they cannot: the redistributor keeps the property and
+pending tables it was first given until the next reset.
+
+The kernel that loads a hibernation image enables LPIs with its own
+tables, allocated wherever the early allocations of that boot left free
+memory, which moves by a few 64K steps from boot to boot. When the
+restored kernel's tables are not at the same place, it cannot point the
+redistributors at them, its LPI configuration is never seen, and the
+redistributors write pending state into memory it uses for something
+else: NVMe and Wi-Fi lose their MSIs after about half of the restores.
+
+When the device tree provides a reserved-memory region named
+"gic-lpi-tables", allocate the property table and the redistributors'
+pending tables from it, so that every kernel uses the same tables, and
+provide one on the X13s.
+---
+ .../qcom/sc8280xp-lenovo-thinkpad-x13s.dts    | 11 ++++
+ drivers/irqchip/irq-gic-v3-its.c              | 59 ++++++++++++++++++-
+ 2 files changed, 68 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sc8280xp-lenovo-thinkpad-x13s.dts b/arch/arm64/boot/dts/qcom/sc8280xp-lenovo-thinkpad-x13s.dts
+index ee0928721..9b26cb9d5 100644
+--- a/arch/arm64/boot/dts/qcom/sc8280xp-lenovo-thinkpad-x13s.dts
++++ b/arch/arm64/boot/dts/qcom/sc8280xp-lenovo-thinkpad-x13s.dts
+@@ -287,6 +287,17 @@ linux,cma {
+ 			reusable;
+ 			linux,cma-default;
+ 		};
++
++		/*
++		 * LPI property and pending tables, at the same place in every
++		 * kernel so that a kernel restored from hibernation finds the
++		 * redistributors using its own tables.
++		 */
++		gic-lpi-tables {
++			size = <0x0 0x100000>;
++			alignment = <0x0 0x10000>;
++			alloc-ranges = <0x8 0x0 0x0 0x40000000>;
++		};
+ 	};
+ 
+ 	thermal-zones {
+diff --git a/drivers/irqchip/irq-gic-v3-its.c b/drivers/irqchip/irq-gic-v3-its.c
+index 0dda9cf69..f386c777e 100644
+--- a/drivers/irqchip/irq-gic-v3-its.c
++++ b/drivers/irqchip/irq-gic-v3-its.c
+@@ -26,6 +26,7 @@
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/of_irq.h>
++#include <linux/of_reserved_mem.h>
+ #include <linux/of_pci.h>
+ #include <linux/of_platform.h>
+ #include <linux/percpu.h>
+@@ -2264,6 +2265,49 @@ static void gic_reset_prop_table(void *va)
+ 	gic_flush_dcache_to_poc(va, LPI_PROPBASE_SZ);
+ }
+ 
++/*
++ * Once LPIs are enabled on a redistributor, it may be impossible to point it
++ * at other tables. The kernel that loads a hibernation image enables LPIs with
++ * its own tables, so the restored kernel can only keep working if both
++ * kernels put their tables at the same place. A reserved-memory region named
++ * "gic-lpi-tables" provides that place.
++ */
++static phys_addr_t its_lpi_rmem_base, its_lpi_rmem_size, its_lpi_rmem_used;
++
++static struct page *its_lpi_rmem_alloc(size_t size)
++{
++	static bool looked_up;
++	phys_addr_t pa;
++
++	if (!looked_up) {
++		struct device_node *np;
++		struct reserved_mem *rmem = NULL;
++
++		looked_up = true;
++		np = of_find_node_by_path("/reserved-memory/gic-lpi-tables");
++		if (np) {
++			rmem = of_reserved_mem_lookup(np);
++			of_node_put(np);
++		}
++		if (rmem) {
++			its_lpi_rmem_base = rmem->base;
++			its_lpi_rmem_size = rmem->size;
++			pr_info("GICv3: LPI tables in reserved memory @%pa\n",
++				&its_lpi_rmem_base);
++		}
++	}
++
++	if (!its_lpi_rmem_size)
++		return NULL;
++
++	pa = ALIGN(its_lpi_rmem_base + its_lpi_rmem_used, SZ_64K);
++	if (pa + size > its_lpi_rmem_base + its_lpi_rmem_size)
++		return NULL;
++	its_lpi_rmem_used = pa + size - its_lpi_rmem_base;
++
++	return pfn_to_page(PHYS_PFN(pa));
++}
++
+ static struct page *its_allocate_prop_table(gfp_t gfp_flags)
+ {
+ 	struct page *prop_page;
+@@ -2337,7 +2381,11 @@ static int __init its_setup_lpi_prop_table(void)
+ 		lpi_id_bits = min_t(u32,
+ 				    GICD_TYPER_ID_BITS(gic_rdists->gicd_typer),
+ 				    ITS_MAX_LPI_NRBITS);
+-		page = its_allocate_prop_table(GFP_NOWAIT);
++		page = its_lpi_rmem_alloc(LPI_PROPBASE_SZ);
++		if (page)
++			gic_reset_prop_table(page_address(page));
++		else
++			page = its_allocate_prop_table(GFP_NOWAIT);
+ 		if (!page) {
+ 			pr_err("Failed to allocate PROPBASE\n");
+ 			return -ENOMEM;
+@@ -3100,7 +3148,14 @@ static int __init allocate_lpi_tables(void)
+ 	for_each_possible_cpu(cpu) {
+ 		struct page *pend_page;
+ 
+-		pend_page = its_allocate_pending_table(GFP_NOWAIT);
++		pend_page = its_lpi_rmem_alloc(LPI_PENDBASE_SZ);
++		if (pend_page) {
++			memset(page_address(pend_page), 0, LPI_PENDBASE_SZ);
++			gic_flush_dcache_to_poc(page_address(pend_page),
++						LPI_PENDBASE_SZ);
++		} else {
++			pend_page = its_allocate_pending_table(GFP_NOWAIT);
++		}
+ 		if (!pend_page) {
+ 			pr_err("Failed to allocate PENDBASE for CPU%d\n", cpu);
+ 			return -ENOMEM;

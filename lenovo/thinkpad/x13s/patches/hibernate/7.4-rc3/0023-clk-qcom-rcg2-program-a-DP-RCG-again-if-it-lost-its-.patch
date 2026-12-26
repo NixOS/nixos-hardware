@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Mon, 30 Nov 2026 21:16:48 -0500
+Subject: [PATCH 23/35] clk: qcom: rcg2: program a DP RCG again if it lost its
+ rate
+
+The clock framework only writes a rate to the hardware when it differs
+from the rate it has cached. After a restore from hibernation an RCG holds
+whatever the firmware left there, while the framework still has the
+configuration from before the hibernation, so the DP controller setting
+the same pixel rate again never reaches the hardware.
+
+On the Lenovo ThinkPad X13s the firmware drives the eDP panel without
+widebus and leaves the pixel clock RCG at the full 156.1 MHz pixel rate,
+while Linux uses widebus and wants half of that. After a restore the eDP
+controller runs from a pixel clock twice too fast and the panel shows
+static until a mode with a different pixel clock is set.
+
+The source of a DP RCG is a PHY PLL, which runs only once the PHY is
+powered on, so the configuration can't be put back when the clock
+controller is restored. The DP controller powers the PHY on before it
+prepares the pixel clock: compare the hardware with the cached parent and
+rate there and program it again if they differ.
+---
+ drivers/clk/qcom/clk-rcg2.c | 38 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/drivers/clk/qcom/clk-rcg2.c b/drivers/clk/qcom/clk-rcg2.c
+index c44c51d86..18ae30e5d 100644
+--- a/drivers/clk/qcom/clk-rcg2.c
++++ b/drivers/clk/qcom/clk-rcg2.c
+@@ -1854,7 +1854,45 @@ static int clk_rcg2_dp_determine_rate(struct clk_hw *hw,
+ 	return 0;
+ }
+ 
++/*
++ * The clock framework skips a rate change that matches the rate it has
++ * cached, so if the RCG lost its configuration behind its back (on restore
++ * from hibernation the hardware holds what the firmware left, such as a
++ * pixel clock set up for an eDP panel without widebus), a consumer setting
++ * the same rate again never reaches the hardware. The source of a DP RCG is a
++ * PHY PLL that only runs once the PHY is powered on, so the configuration
++ * can't be put back before then. The DP controller powers the PHY on before
++ * it prepares the pixel clock: check the hardware against the cached parent
++ * and rate there and program it again if they differ.
++ */
++static int clk_rcg2_dp_prepare(struct clk_hw *hw)
++{
++	struct clk_hw *parent = clk_hw_get_parent(hw);
++	unsigned long rate = clk_hw_get_rate(hw);
++	unsigned long parent_rate;
++	int index, ret;
++
++	if (!parent || !rate)
++		return 0;
++
++	index = clk_hw_get_parent_index(hw);
++	if (index < 0)
++		return 0;
++
++	parent_rate = clk_hw_get_rate(parent);
++	if (clk_rcg2_get_parent(hw) == index &&
++	    clk_rcg2_recalc_rate(hw, parent_rate) == rate)
++		return 0;
++
++	ret = clk_rcg2_set_parent(hw, index);
++	if (ret)
++		return ret;
++
++	return clk_rcg2_dp_set_rate(hw, rate, parent_rate);
++}
++
+ const struct clk_ops clk_dp_ops = {
++	.prepare = clk_rcg2_dp_prepare,
+ 	.is_enabled = clk_rcg2_is_enabled,
+ 	.get_parent = clk_rcg2_get_parent,
+ 	.set_parent = clk_rcg2_set_parent,

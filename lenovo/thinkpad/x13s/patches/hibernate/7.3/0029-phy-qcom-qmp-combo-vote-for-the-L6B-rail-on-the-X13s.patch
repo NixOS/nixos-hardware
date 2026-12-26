@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Tue, 1 Dec 2026 09:57:20 -0500
+Subject: [PATCH 29/36] phy: qcom-qmp-combo: vote for the L6B rail on the X13s
+ USB1 PHY
+
+On the Lenovo ThinkPad X13s the second USB-C PHY (usb_1_qmpphy) depends on
+vreg_l6b (0.88 V), a rail that the devicetree only assigns to the eDP PHY
+of the internal display. As long as the display is on this goes
+unnoticed.
+
+The display powers its PHY down when freezing for hibernation, so the
+hibernation image records L6B as disabled, and the RPMh votes sent again
+on restore switch it off. When the USB PHY is initialized again during
+the restore, qmp_combo_usb_power_on() then times out waiting for
+PHYSTATUS ("phy initialization timed-out"), dwc3_core_init() fails and
+leaves the controller in reset, and initializing the root hub PHYs
+afterwards stalls the CPU (hard lockup).
+
+Add a "vdda-qref" supply to the sc8280xp USB43DP PHY and wire it up to
+L6B for usb_1_qmpphy on the X13s, so that USB holds its own vote.
+
+The rail was taken from the Windows ACPI tables (DSDT) of the X13s, where
+the second USB controller (URS1) votes L1C, L4B, L13C, L3B and L6B in D0.
+Which PHY block it feeds is not known, the supply name is provisional,
+and the binding is not updated. The other controllers' extra DSDT rails
+(L6D for URS0; L4D, L6D and L9D for the multiport controller) are held
+by the PCIe PHYs and are not added here.
+---
+ .../boot/dts/qcom/sc8280xp-lenovo-thinkpad-x13s.dts    |  1 +
+ drivers/phy/qualcomm/phy-qcom-qmp-combo.c              | 10 ++++++++--
+ 2 files changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sc8280xp-lenovo-thinkpad-x13s.dts b/arch/arm64/boot/dts/qcom/sc8280xp-lenovo-thinkpad-x13s.dts
+index 06450175f..4c663cf82 100644
+--- a/arch/arm64/boot/dts/qcom/sc8280xp-lenovo-thinkpad-x13s.dts
++++ b/arch/arm64/boot/dts/qcom/sc8280xp-lenovo-thinkpad-x13s.dts
+@@ -1423,6 +1423,7 @@ &usb_1_hsphy {
+ &usb_1_qmpphy {
+ 	vdda-phy-supply = <&vreg_l4b>;
+ 	vdda-pll-supply = <&vreg_l3b>;
++	vdda-qref-supply = <&vreg_l6b>;
+ 
+ 	mode-switch;
+ 	orientation-switch;
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+index c39ced168..55bacb3d4 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+@@ -2354,6 +2354,12 @@ static struct regulator_bulk_data qmp_phy_vreg_l[] = {
+ 	{ .supply = "vdda-pll", .init_load_uA = 36000, },
+ };
+ 
++static struct regulator_bulk_data sc8280xp_usb43dp_vreg_l[] = {
++	{ .supply = "vdda-phy", .init_load_uA = 21800, },
++	{ .supply = "vdda-pll", .init_load_uA = 36000, },
++	{ .supply = "vdda-qref", },
++};
++
+ static struct regulator_bulk_data qmp_phy_vreg_refgen[] = {
+ 	{ .supply = "vdda-phy", .init_load_uA = 21800 },
+ 	{ .supply = "vdda-pll", .init_load_uA = 36000 },
+@@ -2960,8 +2966,8 @@ static const struct qmp_phy_cfg sc8280xp_usb43dpphy_cfg = {
+ 
+ 	.reset_list		= msm8996_usb3phy_reset_l,
+ 	.num_resets		= ARRAY_SIZE(msm8996_usb3phy_reset_l),
+-	.vreg_list		= qmp_phy_vreg_l,
+-	.num_vregs		= ARRAY_SIZE(qmp_phy_vreg_l),
++	.vreg_list		= sc8280xp_usb43dp_vreg_l,
++	.num_vregs		= ARRAY_SIZE(sc8280xp_usb43dp_vreg_l),
+ 	.regs			= qmp_v5_5nm_usb3phy_regs_layout,
+ };
+ 

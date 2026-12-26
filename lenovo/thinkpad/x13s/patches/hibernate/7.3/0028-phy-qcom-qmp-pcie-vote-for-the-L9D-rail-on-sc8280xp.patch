@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Tue, 1 Dec 2026 01:40:45 -0500
+Subject: [PATCH 28/36] phy: qcom-qmp-pcie: vote for the L9D rail on sc8280xp
+
+On the Lenovo ThinkPad X13s the PCIe PHYs depend on vreg_l9d (0.912 V),
+which the devicetree only assigns to the USB0 HS PHY (vdda-pll) and the
+USB0 QMP PHY (vdda-phy). As long as USB keeps the rail enabled this goes
+unnoticed.
+
+Once the USB PHYs are powered down for hibernation, the hibernation image
+records the rail as disabled, and the RPMh votes sent again on restore
+switch it off before the PCIe controllers are initialized again. All
+three PCIe PHYs then time out in qmp_pcie_power_on() ("phy
+initialization timed-out") and the board resets on the first access to
+the NVMe root port.
+
+Add the rail as the "vdda-qref" supply of the sc8280xp PCIe PHYs, as
+sm8550 already lists it, and wire it up on the X13s, so that PCIe holds
+its own vote.
+
+The rail was taken from the Windows ACPI tables (DSDT) of the X13s,
+where every PCIe controller (PCI2..PCI6) votes L4D, L6D, L9D and L1C in
+D0. L1C (1.8 V) turned out not to be needed: restores succeed with L9D
+alone. Which PHY block L9D feeds (QREF reference clock distribution or
+the PHY itself) is not known, so the supply name is provisional and the
+binding is not updated.
+---
+ .../dts/qcom/sc8280xp-lenovo-thinkpad-x13s.dts   |  3 +++
+ drivers/phy/qualcomm/phy-qcom-qmp-pcie.c         | 16 ++++++++++------
+ 2 files changed, 13 insertions(+), 6 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sc8280xp-lenovo-thinkpad-x13s.dts b/arch/arm64/boot/dts/qcom/sc8280xp-lenovo-thinkpad-x13s.dts
+index dad828a7c..06450175f 100644
+--- a/arch/arm64/boot/dts/qcom/sc8280xp-lenovo-thinkpad-x13s.dts
++++ b/arch/arm64/boot/dts/qcom/sc8280xp-lenovo-thinkpad-x13s.dts
+@@ -962,6 +962,7 @@ &pcie2a {
+ &pcie2a_phy {
+ 	vdda-phy-supply = <&vreg_l6d>;
+ 	vdda-pll-supply = <&vreg_l4d>;
++	vdda-qref-supply = <&vreg_l9d>;
+ 
+ 	status = "okay";
+ };
+@@ -983,6 +984,7 @@ &pcie3a {
+ &pcie3a_phy {
+ 	vdda-phy-supply = <&vreg_l6d>;
+ 	vdda-pll-supply = <&vreg_l4d>;
++	vdda-qref-supply = <&vreg_l9d>;
+ 
+ 	status = "okay";
+ };
+@@ -1028,6 +1030,7 @@ wifi@0 {
+ &pcie4_phy {
+ 	vdda-phy-supply = <&vreg_l6d>;
+ 	vdda-pll-supply = <&vreg_l4d>;
++	vdda-qref-supply = <&vreg_l9d>;
+ 
+ 	status = "okay";
+ };
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c b/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c
+index da83358c9..707bfda63 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c
+@@ -4094,6 +4094,10 @@ static const char * const sm8550_qmp_phy_vreg_l[] = {
+ 	"vdda-phy", "vdda-pll", "vdda-qref",
+ };
+ 
++static const char * const sc8280xp_qmp_phy_vreg_l[] = {
++	"vdda-phy", "vdda-pll", "vdda-qref",
++};
++
+ /* list of resets */
+ static const char * const ipq8074_pciephy_reset_l[] = {
+ 	"phy", "common",
+@@ -4872,8 +4876,8 @@ static const struct qmp_phy_cfg sc8280xp_qmp_gen3x2_pciephy_cfg = {
+ 
+ 	.reset_list		= sdm845_pciephy_reset_l,
+ 	.num_resets		= ARRAY_SIZE(sdm845_pciephy_reset_l),
+-	.vreg_list		= qmp_phy_vreg_l,
+-	.num_vregs		= ARRAY_SIZE(qmp_phy_vreg_l),
++	.vreg_list		= sc8280xp_qmp_phy_vreg_l,
++	.num_vregs		= ARRAY_SIZE(sc8280xp_qmp_phy_vreg_l),
+ 	.regs			= pciephy_v5_regs_layout,
+ 
+ 	.pwrdn_ctrl		= SW_PWRDN | REFCLK_DRV_DSBL,
+@@ -4908,8 +4912,8 @@ static const struct qmp_phy_cfg sc8280xp_qmp_gen3x4_pciephy_cfg = {
+ 
+ 	.reset_list		= sdm845_pciephy_reset_l,
+ 	.num_resets		= ARRAY_SIZE(sdm845_pciephy_reset_l),
+-	.vreg_list		= qmp_phy_vreg_l,
+-	.num_vregs		= ARRAY_SIZE(qmp_phy_vreg_l),
++	.vreg_list		= sc8280xp_qmp_phy_vreg_l,
++	.num_vregs		= ARRAY_SIZE(sc8280xp_qmp_phy_vreg_l),
+ 	.regs			= pciephy_v5_regs_layout,
+ 
+ 	.pwrdn_ctrl		= SW_PWRDN | REFCLK_DRV_DSBL,
+@@ -4985,8 +4989,8 @@ static const struct qmp_phy_cfg sm8350_qmp_gen3x1_pciephy_cfg = {
+ 
+ 	.reset_list		= sdm845_pciephy_reset_l,
+ 	.num_resets		= ARRAY_SIZE(sdm845_pciephy_reset_l),
+-	.vreg_list		= qmp_phy_vreg_l,
+-	.num_vregs		= ARRAY_SIZE(qmp_phy_vreg_l),
++	.vreg_list		= sc8280xp_qmp_phy_vreg_l,
++	.num_vregs		= ARRAY_SIZE(sc8280xp_qmp_phy_vreg_l),
+ 	.regs			= pciephy_v5_regs_layout,
+ 
+ 	.pwrdn_ctrl		= SW_PWRDN | REFCLK_DRV_DSBL,
