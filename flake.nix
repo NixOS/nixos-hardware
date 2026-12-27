@@ -51,6 +51,7 @@
           apple-imac-12-2 = import ./apple/imac/12-2;
           apple-imac-14-2 = import ./apple/imac/14-2;
           apple-imac-18-2 = import ./apple/imac/18-2;
+          apple-imac-18-3 = import ./apple/imac/18-3;
           apple-macbook-air-3 = import ./apple/macbook-air/3;
           apple-macbook-air-4 = import ./apple/macbook-air/4;
           apple-macbook-air-5 = import ./apple/macbook-air/5;
