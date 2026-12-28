@@ -53,7 +53,11 @@ let
     dontStrip = true;
   });
 
-  pythonEnv = buildPackages.python3.withPackages (ps: [ ps.libfdt ps.setuptools ps.pyelftools ]);
+  pythonEnv = buildPackages.python3.withPackages (ps: [
+    ps.libfdt
+    ps.setuptools
+    ps.pyelftools
+  ]);
 
   ubootLibrem5 = buildUBoot {
     version = "unstable-2025-03-25";
