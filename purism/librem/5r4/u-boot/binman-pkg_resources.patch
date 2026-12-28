@@ -1,0 +1,41 @@
+binman: replace pkg_resources with importlib.resources
+
+pkg_resources is deprecated and no longer provided by recent setuptools
+releases, so binman fails with ModuleNotFoundError at the final BINMAN
+step.
+
+Adapted from upstream U-Boot "binman: migrate from pkg_resources to
+importlib" (Yannic Moog, v3, 2025):
+https://www.mail-archive.com/u-boot@lists.denx.de/msg549105.html
+This u-boot (2022.10) has no importlib try/except import block yet, so
+the import is replaced directly.
+
+--- a/tools/binman/control.py
++++ b/tools/binman/control.py
+@@ -8,7 +8,7 @@
+ from collections import OrderedDict
+ import glob
+ import os
+-import pkg_resources
++import importlib.resources
+ import re
+ 
+ import sys
+@@ -89,7 +89,7 @@
+             msg = ''
+         return tag, msg
+ 
+-    my_data = pkg_resources.resource_string(__name__, 'missing-blob-help')
++    my_data = importlib.resources.files(__package__).joinpath('missing-blob-help').read_bytes()
+     re_tag = re.compile('^([-a-z0-9]+):$')
+     result = {}
+     tag = None
+@@ -136,7 +136,7 @@
+     Returns:
+         Set of paths to entry class filenames
+     """
+-    glob_list = pkg_resources.resource_listdir(__name__, 'etype')
++    glob_list = [entry.name for entry in importlib.resources.files(__package__).joinpath('etype').iterdir() if entry.name.endswith('.py') and entry.is_file()]
+     glob_list = [fname for fname in glob_list if fname.endswith('.py')]
+     return set([os.path.splitext(os.path.basename(item))[0]
+                 for item in glob_list
