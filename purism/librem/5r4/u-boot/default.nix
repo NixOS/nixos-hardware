@@ -39,7 +39,7 @@ let
     };
     enableParallelBuilding = true;
     hardeningDisable = [ "all" ];
-    NIX_CFLAGS_COMPILE = "-Wno-error=array-bounds";
+    NIX_CFLAGS_COMPILE = "-Wno-error=array-bounds -Wno-error=unused-but-set-variable";
     NIX_LDFLAGS = "--no-warn-rwx-segments";
     buildFlags = [
       "PLAT=imx8mq"
