@@ -1,5 +1,6 @@
 {
   stdenv,
+  buildPackages,
   buildUBoot,
   fetchurl,
   fetchFromGitLab,
@@ -52,6 +53,8 @@ let
     dontStrip = true;
   });
 
+  pythonEnv = buildPackages.python3.withPackages (ps: [ ps.libfdt ps.setuptools ps.pyelftools ]);
+
   ubootLibrem5 = buildUBoot {
     version = "unstable-2025-03-25";
     defconfig = "librem5_defconfig";
@@ -66,6 +69,7 @@ let
     BL31 = "${arm-trusted-firmware-imx8mq}/bl31.bin";
     preConfigure = ''
       cp $BL31 .
+      export PYTHONPATH="${pythonEnv}/${pythonEnv.sitePackages}"
       cp ${firmware-imx}/* .
     '';
     preInstall = ''
