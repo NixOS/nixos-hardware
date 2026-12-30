@@ -59,11 +59,7 @@ The `NIXPKGS_ALLOW_UNFREE` environment variable indicates that unfree firmware i
 >
 > If it does not work, your best bet is to follow the advice here, which will flash U-Boot built and maintained by Purism: https://forums.puri.sm/t/can-someone-with-serial-console-access-try-nixos-kernel-on-librem-5/19121/27
 
-To flash U-Boot to the device, use one of the following (assuming you've built U-Boot to `./result`):
-
-- if you're running an existing OS on the Librem 5 and built U-Boot on the Librem 5 or copied it over with `nix copy`, run `# result/bin/u-boot-install-librem5 /dev/mmcblk0` on the Librem 5 itself
-- if you've mounted the Librem 5's internal MMC via Jumpdrive, run `# TARGET="$(pwd)/result" result/bin/u-boot-install-librem5 <path to Librem 5's MMC>` (`TARGET` tells the script where to find the `u-boot.imx` image)
-- if you want to flash U-Boot manually (not recommended!), use `dd if=/dev/zero of=<path to MMC> bs=1024 count=1055 seek=2` and `dd if=result/uboot.imx conv=notrunc of=<path to MMC> bs=1024 seek=33`
+To flash the built U-Boot to the device, see [FLASHING.md](FLASHING.md). It describes writing U-Boot to the eMMC with Purism's install script, verifying the result, and restoring the backup if a write goes wrong.
 
 At this point, if you have an OS installed on your Librem 5, it's best to reboot into it to check that U-Boot was flashed correctly.
 If that's the case, reboot back into Jumpdrive.
