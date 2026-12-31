@@ -1,17 +1,8 @@
-{
-  lib,
-  pkgs,
-  config,
-  ...
-}:
+{ lib, ... }:
 {
   imports = [
-    ../../common/cpu/amd
     ../../common/cpu/amd/pstate.nix
-    ../../common/cpu/amd/zenpower.nix
-    ../../common/cpu/amd/raphael/igpu.nix
     ../../common/gpu/amd
-    ../../common/gpu/nvidia
     ../../common/gpu/nvidia/ada-lovelace
     ../../common/gpu/nvidia/prime.nix
     ../../common/hidpi.nix
@@ -24,12 +15,24 @@
   # https://lore.kernel.org/all/20221012221028.4817-1-mario.limonciello@amd.com/T/
   boot.kernelParams = [ "gpiolib_acpi.ignore_interrupt=AMDI0030:00@6" ];
 
+  # Rebind the built-in PS/2 keyboard controller (atkbd) on resume to prevent
+  # it from becoming unresponsive after suspend.
+  powerManagement.resumeCommands = ''
+    echo -n "serio0" > /sys/bus/serio/drivers/atkbd/unbind 2>/dev/null || true
+    echo -n "serio0" > /sys/bus/serio/drivers/atkbd/bind   2>/dev/null || true
+  '';
+
   hardware.nvidia = {
     primeBatterySaverSpecialisation = lib.mkDefault true;
     modesetting.enable = lib.mkDefault true;
+    powerManagement = {
+      enable = lib.mkDefault true;
+      finegrained = lib.mkDefault true;
+    };
+    dynamicBoost.enable = lib.mkDefault true;
     prime = {
-      amdgpuBusId = "PCI:6:0:0";
-      nvidiaBusId = "PCI:1:0:0";
+      amdgpuBusId = lib.mkDefault "PCI:6:0:0";
+      nvidiaBusId = lib.mkDefault "PCI:1:0:0";
     };
   };
 }
