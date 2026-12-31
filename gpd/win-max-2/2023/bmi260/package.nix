@@ -3,6 +3,7 @@
   stdenv,
   fetchFromGitHub,
   kernel,
+  kernelModuleMakeFlags,
 }:
 
 stdenv.mkDerivation (finalAttr: {
@@ -20,12 +21,15 @@ stdenv.mkDerivation (finalAttr: {
 
   nativeBuildInputs = kernel.moduleBuildDependencies;
 
-  makeFlags = [ "KERNEL_SRC=${kernel.dev}/lib/modules/${kernel.modDirVersion}/build" ];
+  makeFlags = [
+    "KERNEL_SRC=${kernel.dev}/lib/modules/${kernel.modDirVersion}/build"
+  ]
+  ++ kernelModuleMakeFlags;
 
   installPhase = ''
     runHook preInstall
 
-    install *.ko -Dm444 -t $out/lib/modules/${kernel.modDirVersion}/kernel/drivers/bmi260
+    make modules_install INSTALL_MOD_PATH=$out $makeFlags
 
     runHook postInstall
   '';
