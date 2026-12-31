@@ -1,0 +1,32 @@
+Use a fixed banner label instead of a build date.
+
+Nix builds are reproducible, so the date in the banner would always be
+the same clamped value (1 Jan 1980) and identifies nothing. The version
+and the source rev already identify the build, so replace the date with
+a label that says where this build comes from.
+
+--- a/cmd/version.c
++++ b/cmd/version.c
+@@ -15,7 +15,7 @@
+ #include <asm/cb_sysinfo.h>
+ #endif
+ 
+-#define U_BOOT_VERSION_STRING U_BOOT_VERSION " (" U_BOOT_DATE " - " \
+-	U_BOOT_TIME " " U_BOOT_TZ ")" CONFIG_IDENT_STRING
++#define U_BOOT_VERSION_STRING U_BOOT_VERSION " (Purism-based NixOS build)" \
++	CONFIG_IDENT_STRING
+ 
+ const char version_string[] = U_BOOT_VERSION_STRING;
+--- a/common/spl/spl.c
++++ b/common/spl/spl.c
+@@ -894,7 +894,7 @@
+ 	gd->have_console = 1;
+ 
+ #if CONFIG_IS_ENABLED(BANNER_PRINT)
+-	puts("\nU-Boot " SPL_TPL_NAME " " PLAIN_VERSION " (" U_BOOT_DATE " - "
+-	     U_BOOT_TIME " " U_BOOT_TZ ")\n");
++	puts("\nU-Boot " SPL_TPL_NAME " " PLAIN_VERSION
++	     " (Purism-based NixOS build)\n");
+ #endif
+ #ifdef CONFIG_SPL_DISPLAY_PRINT
+
