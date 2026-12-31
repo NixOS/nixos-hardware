@@ -142,7 +142,8 @@ channel users.
 old-module-name = deprecated "issue-number" "old-module-name" (import ./new/path);
 ```
 
-**For channel users**, add an assertion in the old module's `default.nix`:
+**For channel users**, add an assertion in the old module's `default.nix`.
+Replace `<migration-guide-url>` with the URL of your module's migration guide.
 
 ```nix
 { ... }:
@@ -151,7 +152,7 @@ old-module-name = deprecated "issue-number" "old-module-name" (import ./new/path
   assertions = [
     {
       assertion = false;
-      message = "Importing path/to/old/module (default.nix) directly is deprecated! See https://github.com/NixOS/nixos-hardware/blob/master/path/to/DEPRECATION.md for more details";
+      message = "Importing path/to/old/module (default.nix) directly is deprecated! See <migration-guide-url> for more details";
     }
   ];
 }
