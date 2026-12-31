@@ -20,6 +20,9 @@ let
   ];
 
   aarch64Systems = [
+    "lenovo-thinkpad-t14s-qualcomm-gen6"
+    "lenovo-thinkpad-t14s-qualcomm-gen6-oled"
+    "lenovo-yoga-slim-7x"
     "raspberry-pi-3"
     "raspberry-pi-4"
     "raspberry-pi-5"
