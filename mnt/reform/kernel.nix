@@ -7,45 +7,73 @@
   ...
 }:
 let
-  sources = lib.importJSON ./sources.json;
-  modDirVersion = sources.modDirVersion;
-  reformDebianPackages = fetchFromGitLab sources.reformDebianPackages;
   linuxPkg =
     {
       lib,
-      fetchzip,
+      fetchurl,
       buildLinux,
       callPackage,
       ...
     }@args:
+    let
+      version = "7.3.9";
+      src = fetchurl {
+        url = "mirror://kernel/linux/kernel/v${lib.versions.major version}.x/linux-${version}.tar.xz";
+        hash = "sha256-C042r/po3P6F/uRXXhdgBg+/XUexeU1j+VCcGl3MNK4=";
+      };
+      modDirVersion = lib.versions.pad 3 version;
+    in
+
     buildLinux (
       args
-      // rec {
+      // {
         version = "${modDirVersion}-mnt-reform";
-        inherit modDirVersion;
+        inherit src modDirVersion;
 
-        src = fetchzip {
-          url = "mirror://kernel/linux/kernel/v${lib.versions.major modDirVersion}.x/linux-${modDirVersion}.tar.xz";
-          hash = "sha256-cdQbdColRBCzQPWojIVpLs6Rmuk91bBPtqf8DsmkSxU=";
-        };
-
-        kernelPatches =
-          (map (patch: {
-            name = patch;
-            patch = "${reformDebianPackages}/${patch}";
-          }) (import ./kernelPatches.nix))
-          ++ [
-            {
-              name = "reform-dts";
-              patch = callPackage ./dtsPatch.nix {
-                inherit reformDebianPackages;
-                kernelSource = src;
-              };
-            }
-          ];
+        kernelPatches = [
+          {
+            name = "mnt-reform-patches";
+            patch = callPackage (
+              {
+                lib,
+                stdenvNoCC,
+                fetchurl,
+                fetchFromGitLab,
+              }:
+              let
+                version = "7.3.6";
+                base = fetchurl {
+                  url = "mirror://kernel/linux/kernel/v${lib.versions.major version}.x/linux-${version}.tar.xz";
+                  hash = "sha256-gYPUdadqD6/6ktbNUAr0IfWJ39AwCg8QYLuHXhHUVyM=";
+                };
+                patched = fetchFromGitLab {
+                  domain = "source.mnt.re";
+                  owner = "reform";
+                  repo = "linux";
+                  rev = "e0f7adfe69d4233db87d88fb05d9d124a392f269";
+                  hash = "sha256-hjA3YcOaVTrh28SeO+m/mrQ+eB7xd3hQAyb+WIdytvo=";
+                };
+              in
+              stdenvNoCC.mkDerivation {
+                pname = "mnt-reform-patches";
+                inherit version;
+                srcs = [
+                  base
+                  patched
+                ];
+                sourceRoot = ".";
+                dontPatch = true;
+                buildPhase = ''
+                  ls -la
+                  diff -rupN --no-dereference linux-${version} source > $out || true
+                '';
+              }
+            ) { };
+          }
+        ];
 
         structuredExtraConfig = with lib.kernel; {
-          # configuration options from https://source.mnt.re/reform/reform-debian-packages/-/blob/7f31ba3a6742d60d8d502c1d86e63ef5df3916bf/linux/config
+          # configuration options from https://source.mnt.re/reform/linux-ci/-/blob/0a62e31bee1090589994988f40ce46428bd06f02/config
           DRM_LVDS_CODEC = module;
           DRM_CDNS_MHDP8546 = module;
           DRM_CDNS_HDMI_CEC = module;
@@ -82,16 +110,11 @@ let
           IMX2_WDT = yes;
           DRM_SAMSUNG_DSIM = yes;
           PHY_FSL_SAMSUNG_HDMI_PHY = yes;
-          DRM = yes;
           DRM_PANEL_MNT_POCKET_REFORM = module;
           IMX8M_BLK_CTRL = yes;
           IMX_GPCV2_PM_DOMAINS = yes;
           DRM_DISPLAY_CONNECTOR = yes;
           DRM_FSL_LDB = yes;
-          BACKLIGHT_CLASS_DEVICE = yes;
-          BACKLIGHT_PWM = yes;
-          BACKLIGHT_GPIO = yes;
-          BACKLIGHT_LED = yes;
           CPU_FREQ_GOV_PERFORMANCE = yes;
           CPU_FREQ_GOV_POWERSAVE = yes;
           CPU_FREQ_GOV_USERSPACE = yes;
@@ -109,15 +132,15 @@ let
           IMX_REMOTEPROC = module;
           IMX_DSP_REMOTEPROC = module;
 
-          PCI_MESON = yes;
+          PCI_MESON = module;
           DWMAC_MESON = module;
           MDIO_BUS_MUX_MESON_G12A = module;
-          I2C_MESON = yes;
-          PWM_MESON = yes;
-          USB_DWC3_MESON_G12A = yes;
-          MMC_MESON_GX = yes;
-          MMC_MESON_MX_SDIO = yes;
-          MESON_DDR_PMU = yes;
+          I2C_MESON = module;
+          PWM_MESON = module;
+          USB_DWC3_MESON_G12A = module;
+          MMC_MESON_GX = module;
+          MMC_MESON_MX_SDIO = module;
+          MESON_DDR_PMU = module;
           RTW88_8822CS = module;
 
           ARCH_ROCKCHIP = yes;
@@ -138,6 +161,40 @@ let
           REGULATOR_FIXED_VOLTAGE = yes;
           GPIO_ROCKCHIP = yes;
           PL330_DMA = yes;
+
+          INTERCONNECT_QCOM_SM8550 = yes;
+          PINCTRL_SM8550 = yes;
+          PINCTRL_SM8550_LPASS_LPI = module; # changed to module
+          SM_CAMCC_8550 = yes;
+          SM_GCC_8550 = yes;
+          SM_GPUCC_8550 = yes;
+          SM_TCSRCC_8550 = yes;
+          SM_VIDEOCC_8550 = yes;
+          SM_DISPCC_8550 = yes;
+          USB_QCOM_EUD = yes;
+          INTERCONNECT_QCOM_SM8750 = yes;
+          PINCTRL_SM8750 = yes;
+          SM_TCSRCC_8750 = yes;
+          SM_GPUCC_8750 = yes;
+          SM_VIDEOCC_8750 = yes;
+          CLK_KAANAPALI_GCC = module;
+          GUNYAH_WATCHDOG = yes;
+          QCOM_GENI_SE = module;
+          SPMI_PMIC_CLKDIV = yes;
+          REGULATOR_QCOM_REFGEN = module;
+          VIDEO_OV5647 = module;
+
+          MNTRE_SC = module;
+
+          BACKLIGHT_CLASS_DEVICE = yes;
+          BACKLIGHT_GPIO = yes;
+          BACKLIGHT_LED = yes;
+          BACKLIGHT_PWM = yes;
+          CPU_IDLE_GOV_LADDER = yes;
+          I2C_GPIO = yes;
+          PWM_GPIO = yes;
+          DM_CRYPT = module;
+          SND_DUMMY = module;
         };
       }
       // (args.argsOverride or { })
