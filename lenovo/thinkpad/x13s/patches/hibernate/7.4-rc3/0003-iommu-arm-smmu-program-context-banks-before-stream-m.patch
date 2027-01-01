@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Wed, 25 Nov 2026 02:41:04 -0500
+Subject: [PATCH 03/35] iommu/arm-smmu: program context banks before stream
+ mapping entries
+
+arm_smmu_device_reset() writes the stream mapping entries first and only
+then the context banks they point to. If the hardware still holds a
+different context bank configuration than the driver's, any master that
+is active while the entries are written translates through that stale
+configuration until the context bank loop catches up.
+
+This happens when restoring from hibernation on the Lenovo ThinkPad X13s
+(SC8280XP): the boot kernel does not load the display driver, so the
+display keeps scanning out the firmware framebuffer through the stream
+mapping the bootloader set up. When the restored kernel's
+arm_smmu_pm_resume() routes the display's stream to its own context bank,
+that bank still has the boot kernel's configuration, whose page tables
+live in memory the image has just overwritten. The resulting walk through
+garbage makes the firmware reset the board.
+
+Program the context banks, run the implementation reset (which also
+writes per-context-bank ACTLRs), and invalidate and sync the TLBs before
+writing the stream mapping entries, so that no stream is ever routed to a
+context bank that is not fully set up.
+---
+ drivers/iommu/arm/arm-smmu/arm-smmu.c | 22 ++++++++++++++++------
+ 1 file changed, 16 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.c b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+index 8d50a4ad2..40e9f8a48 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+@@ -1665,12 +1665,14 @@ static void arm_smmu_device_reset(struct arm_smmu_device *smmu)
+ 	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_sGFSR, reg);
+ 
+ 	/*
+-	 * Reset stream mapping groups: Initial values mark all SMRn as
+-	 * invalid and all S2CRn as bypass unless overridden.
++	 * Program the context banks before any stream is routed to them: the
++	 * hardware may hold a context bank configuration other than ours, e.g.
++	 * the one left by the boot kernel when restoring from hibernation, with
++	 * page tables in memory that has since been overwritten. A master that
++	 * is still active, such as a display scanning out the firmware
++	 * framebuffer, would otherwise translate through that stale state as
++	 * soon as its stream mapping entry is written.
+ 	 */
+-	for (i = 0; i < smmu->num_mapping_groups; ++i)
+-		arm_smmu_write_sme(smmu, i);
+-
+ 	/* Make sure all context banks are disabled and clear CB_FSR  */
+ 	for (i = 0; i < smmu->num_context_banks; ++i) {
+ 		arm_smmu_write_context_bank(smmu, i);
+@@ -1712,8 +1714,16 @@ static void arm_smmu_device_reset(struct arm_smmu_device *smmu)
+ 	if (smmu->impl && smmu->impl->reset)
+ 		smmu->impl->reset(smmu);
+ 
+-	/* Push the button */
+ 	arm_smmu_tlb_sync_global(smmu);
++
++	/*
++	 * Reset stream mapping groups: Initial values mark all SMRn as
++	 * invalid and all S2CRn as bypass unless overridden.
++	 */
++	for (i = 0; i < smmu->num_mapping_groups; ++i)
++		arm_smmu_write_sme(smmu, i);
++
++	/* Push the button */
+ 	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_sCR0, reg);
+ }
+ 

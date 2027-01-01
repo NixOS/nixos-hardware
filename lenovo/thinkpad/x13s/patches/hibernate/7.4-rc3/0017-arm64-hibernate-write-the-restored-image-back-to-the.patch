@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Thu, 26 Nov 2026 08:53:26 -0500
+Subject: [PATCH 17/35] arm64: hibernate: write the restored image back to the
+ point of coherency
+
+The image is written to memory through the CPU caches: pages are
+decompressed, copied or zeroed in place by the kernel that loads it, and
+the pages that have to be relocated are copied by the exit trampoline,
+which only cleans them to the point of unification. Nothing writes the
+image back to the point of coherency.
+
+The image kernel then resumes its devices with much of its memory still
+dirty in the CPU caches. Devices that are not coherent with the caches
+read the stale contents of memory instead, and when the dirty lines are
+evicted later they overwrite whatever the devices wrote meanwhile. On the
+Lenovo ThinkPad X13s, where the display, the GPU and the PCIe
+controllers are not coherent, the display scans out garbage after the
+restore and the NVMe controller stops completing commands.
+
+Clean every image page to the point of coherency once the image has been
+loaded, and clean the relocated pages to the point of coherency in the
+trampoline.
+---
+ arch/arm64/kernel/hibernate-asm.S | 11 ++++++-----
+ kernel/power/snapshot.c           | 29 +++++++++++++++++++++++++++++
+ 2 files changed, 35 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm64/kernel/hibernate-asm.S b/arch/arm64/kernel/hibernate-asm.S
+index 2baefe7a8..1ef81b7f5 100644
+--- a/arch/arm64/kernel/hibernate-asm.S
++++ b/arch/arm64/kernel/hibernate-asm.S
+@@ -34,8 +34,9 @@
+  * All of memory gets written to, including code. We need to clean the kernel
+  * text to the Point of Coherence (PoC) before secondary cores can be booted.
+  * Because the kernel modules and executable pages mapped to user space are
+- * also written as data, we clean all pages we touch to the Point of
+- * Unification (PoU).
++ * also written as data, and devices that are not coherent with the CPU
++ * caches will read the restored memory, we clean all pages we touch to the
++ * Point of Coherence (PoC).
+  *
+  * x0: physical address of temporary page tables
+  * x1: physical address of swapper page tables
+@@ -67,19 +68,19 @@ SYM_CODE_START(swsusp_arch_suspend_exit)
+ 	copy_page	x0, x1, x2, x3, x4, x5, x6, x7, x8, x9
+ 
+ 	add	x1, x10, #PAGE_SIZE
+-	/* Clean the copied page to PoU - based on caches_clean_inval_pou() */
++	/* Clean the copied page to PoC - based on caches_clean_inval_pou() */
+ 	raw_dcache_line_size x2, x3
+ 	sub	x3, x2, #1
+ 	bic	x4, x10, x3
+ 2:	/* clean D line / unified line */
+-alternative_insn "dc cvau, x4",  "dc civac, x4",  ARM64_WORKAROUND_CLEAN_CACHE
++	dc	civac, x4
+ 	add	x4, x4, x2
+ 	cmp	x4, x1
+ 	b.lo	2b
+ 
+ 	ldr	x19, [x19, #HIBERN_PBE_NEXT]
+ 	cbnz	x19, 1b
+-	dsb	ish		/* wait for PoU cleaning to finish */
++	dsb	sy		/* wait for PoC cleaning to finish */
+ 
+ 	/* switch to the restored kernels page tables */
+ 	break_before_make_ttbr_switch	x25, x21, x6, x8
+diff --git a/kernel/power/snapshot.c b/kernel/power/snapshot.c
+index d5dba0e50..bf31de61b 100644
+--- a/kernel/power/snapshot.c
++++ b/kernel/power/snapshot.c
+@@ -36,6 +36,7 @@
+ #include <asm/mmu_context.h>
+ #include <asm/tlbflush.h>
+ #include <asm/io.h>
++#include <asm/cacheflush.h>
+ 
+ #include "power.h"
+ 
+@@ -2750,6 +2751,33 @@ static void *get_buffer(struct memory_bitmap *bm, struct chain_allocator *ca)
+ 	return pbe->address;
+ }
+ 
++#ifdef CONFIG_ARM64
++/*
++ * The image was written to memory through the CPU caches: by decompression, by
++ * copying, or by zeroing. Devices that are not coherent with those caches read
++ * memory directly, and the image kernel resumes them right after the restore,
++ * so write the whole image back to the point of coherency first. Dirty lines
++ * left behind would also be written back later over data those devices put in
++ * memory meanwhile.
++ */
++static void clean_image_to_poc(void)
++{
++	unsigned long pfn, n = 0;
++
++	memory_bm_position_reset(&orig_bm);
++	for (pfn = memory_bm_next_pfn(&orig_bm); pfn != BM_END_OF_MAP;
++	     pfn = memory_bm_next_pfn(&orig_bm)) {
++		unsigned long addr = (unsigned long)page_address(pfn_to_page(pfn));
++
++		dcache_clean_inval_poc(addr, addr + PAGE_SIZE);
++		if (!(++n % 4096))
++			cond_resched();
++	}
++}
++#else
++static inline void clean_image_to_poc(void) { }
++#endif
++
+ /**
+  * snapshot_write_next - Get the address to store the next image page.
+  * @handle: Snapshot handle structure to guide the writing.
+@@ -2871,6 +2899,7 @@ int snapshot_write_finalize(struct snapshot_handle *handle)
+ 	error = hibernate_restore_protect_page(handle->buffer);
+ 	/* Do that only if we have loaded the image entirely */
+ 	if (handle->cur > 1 && handle->cur > nr_meta_pages + nr_copy_pages + nr_zero_pages) {
++		clean_image_to_poc();
+ 		memory_bm_recycle(&orig_bm);
+ 		free_highmem_data();
+ 	}

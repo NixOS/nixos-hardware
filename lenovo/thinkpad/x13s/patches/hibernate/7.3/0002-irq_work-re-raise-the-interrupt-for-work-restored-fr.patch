@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Tue, 24 Nov 2026 02:06:33 -0500
+Subject: [PATCH 02/36] irq_work: re-raise the interrupt for work restored from
+ a hibernation image
+
+irq_work_queue() only raises the irq_work interrupt when it adds the
+first entry to the CPU's list; later entries rely on that interrupt to
+run the whole list. On architectures with an irq_work interrupt the tick
+never runs the raised list.
+
+Work queued on the boot CPU in create_image()'s interrupts-off window
+(syscore_suspend() and friends) is saved in the hibernation image along
+with the non-empty list. The interrupt raised for it is not: it is taken
+and the list run before the image is loaded back, either by the kernel
+that created the image (test_resume, or after writing the image) or not
+at all (a fresh boot). After the restore the list is non-empty with no
+interrupt pending, so nothing queued on that CPU ever runs again.
+
+On a ThinkPad X13s (arm64, 7.4-rc3) a few test_resume cycles left CPU0
+with
+
+  srcu_defer_drain -> sugov_irq_work -> sugov_irq_work ->
+  srcu_irq_work -> srcu_irq_work -> bpf_ringbuf_notify
+
+on its raised list. schedutil stopped changing frequencies, SRCU grace
+periods for those srcu_structs never completed, and synchronize_srcu()
+callers hung (bluetoothd in hid_bpf_destroy_device(), fsnotify mark
+destruction), so the next hibernation failed to freeze tasks.
+
+Re-raise the interrupt from create_image() once control is back from
+the image, while interrupts are still disabled, if the list is not
+empty.
+---
+ include/linux/irq_work.h |  2 ++
+ kernel/irq_work.c        | 19 +++++++++++++++++++
+ kernel/power/hibernate.c |  2 ++
+ 3 files changed, 23 insertions(+)
+
+diff --git a/include/linux/irq_work.h b/include/linux/irq_work.h
+index c5afd053a..933110542 100644
+--- a/include/linux/irq_work.h
++++ b/include/linux/irq_work.h
+@@ -63,8 +63,10 @@ bool irq_work_needs_cpu(void);
+ void irq_work_single(void *arg);
+ 
+ void arch_irq_work_raise(void);
++void irq_work_restore(void);
+ 
+ #else
++static inline void irq_work_restore(void) { }
+ static inline bool irq_work_needs_cpu(void) { return false; }
+ static inline void irq_work_run(void) { }
+ static inline void irq_work_single(void *arg) { }
+diff --git a/kernel/irq_work.c b/kernel/irq_work.c
+index f7e2dc2c3..9ec3fae56 100644
+--- a/kernel/irq_work.c
++++ b/kernel/irq_work.c
+@@ -306,6 +306,25 @@ void irq_work_sync(struct irq_work *work)
+ }
+ EXPORT_SYMBOL_GPL(irq_work_sync);
+ 
++/**
++ * irq_work_restore - re-raise the irq_work interrupt after a memory restore
++ *
++ * Must be called with interrupts disabled on the CPU that has just resumed
++ * from a hibernation image. Work queued on that CPU in the interrupts-off
++ * window before the snapshot is part of the image, but the interrupt raised
++ * for it was taken, and the list run, before the image was loaded back. As
++ * irq_work_queue() only raises the interrupt when it finds the list empty,
++ * the restored list would otherwise never run again.
++ */
++void irq_work_restore(void)
++{
++	lockdep_assert_irqs_disabled();
++
++	if (!llist_empty(this_cpu_ptr(&raised_list)) ||
++	    (!llist_empty(this_cpu_ptr(&lazy_list)) && tick_nohz_tick_stopped()))
++		arch_irq_work_raise();
++}
++
+ static void run_irq_workd(unsigned int cpu)
+ {
+ 	guard(rcu)();
+diff --git a/kernel/power/hibernate.c b/kernel/power/hibernate.c
+index c13f68ab7..7750ab43b 100644
+--- a/kernel/power/hibernate.c
++++ b/kernel/power/hibernate.c
+@@ -27,6 +27,7 @@
+ #include <linux/console.h>
+ #include <linux/cpu.h>
+ #include <linux/freezer.h>
++#include <linux/irq_work.h>
+ #include <linux/gfp.h>
+ #include <linux/syscore_ops.h>
+ #include <linux/ctype.h>
+@@ -365,6 +366,7 @@ static int create_image(int platform_mode)
+ 	if (!in_suspend) {
+ 		events_check_enabled = false;
+ 		clear_or_poison_free_pages();
++		irq_work_restore();
+ 	}
+ 
+ 	platform_leave(platform_mode);

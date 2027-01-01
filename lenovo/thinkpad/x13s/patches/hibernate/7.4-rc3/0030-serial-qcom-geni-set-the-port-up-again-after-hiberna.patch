@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Tue, 1 Dec 2026 10:52:39 -0500
+Subject: [PATCH 30/35] serial: qcom-geni: set the port up again after
+ hibernation
+
+qcom_geni_serial_port_setup() configures the serial engine (UART
+firmware, FIFOs, packing, transfer mode) once, and port->setup keeps it
+from running again on later startups. Restoring from hibernation follows
+a boot that power cycled the SoC, so the serial engine has lost that
+configuration, and the kernel that loaded the image may not even have
+loaded the UART firmware, while the restored port->setup still claims
+that the port is set up. uart_resume_port() then starts up a dead port.
+
+On the Lenovo ThinkPad X13s this takes down Bluetooth after every
+restore: the WCN6855 is attached to such a port, every HCI command times
+out, and even setting the controller up again fails:
+
+  Bluetooth: hci0: command 0x0c01 tx timeout
+  Bluetooth: hci0: setting up wcn6855
+  Bluetooth: hci0: Reading QCA version information failed (-110)
+
+Clear port->setup in a dedicated restore callback, so that the startup
+done by the resume sets the port up from scratch.
+---
+ drivers/tty/serial/qcom_geni_serial.c | 22 +++++++++++++++++++++-
+ 1 file changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/tty/serial/qcom_geni_serial.c b/drivers/tty/serial/qcom_geni_serial.c
+index 8ea43b294..277160342 100644
+--- a/drivers/tty/serial/qcom_geni_serial.c
++++ b/drivers/tty/serial/qcom_geni_serial.c
+@@ -2165,10 +2165,30 @@ static const struct qcom_geni_device_data sa8255p_qcom_geni_uart_data = {
+ 	.set_rate = geni_se_set_perf_level,
+ };
+ 
++/*
++ * The serial engine goes through a power cycle with the SoC when restoring
++ * from hibernation: its configuration is gone, and the kernel that loaded the
++ * image may not even have loaded the UART firmware. Set the port up again
++ * from scratch when it is started up by the resume.
++ */
++static int qcom_geni_serial_restore(struct device *dev)
++{
++	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
++
++	port->setup = false;
++
++	return qcom_geni_serial_resume(dev);
++}
++
+ static const struct dev_pm_ops qcom_geni_serial_pm_ops = {
+ 	SET_RUNTIME_PM_OPS(qcom_geni_serial_runtime_suspend,
+ 			   qcom_geni_serial_runtime_resume, NULL)
+-	SYSTEM_SLEEP_PM_OPS(qcom_geni_serial_suspend, qcom_geni_serial_resume)
++	.suspend = pm_sleep_ptr(qcom_geni_serial_suspend),
++	.resume = pm_sleep_ptr(qcom_geni_serial_resume),
++	.freeze = pm_sleep_ptr(qcom_geni_serial_suspend),
++	.thaw = pm_sleep_ptr(qcom_geni_serial_resume),
++	.poweroff = pm_sleep_ptr(qcom_geni_serial_suspend),
++	.restore = pm_sleep_ptr(qcom_geni_serial_restore),
+ };
+ 
+ static void qcom_geni_serial_sys_shutdown(struct platform_device *pdev)

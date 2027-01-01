@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Wed, 25 Nov 2026 17:12:13 -0500
+Subject: [PATCH 13/36] drm/msm/mdss: reset the display subsystem when
+ restoring from hibernation
+
+msm_mdss_init() resets the display subsystem before it takes over, so
+that the driver does not run on top of whatever the bootloader left
+running. A hibernation image is restored after a power cycle, by a
+kernel that may never have loaded the display driver, and nothing resets
+the subsystem then: it is still scanning out the bootloader's
+framebuffer while the restored kernel programs it again.
+
+On the Lenovo ThinkPad X13s the display's stream faults in the SMMU
+right after the restore (it now translates through the driver's page
+tables), and the board resets when the DPU's complete callback commits
+the restored display state.
+
+Reset the subsystem in the restore callback, as probe does, before
+resuming.
+---
+ drivers/gpu/drm/msm/msm_mdss.c | 27 ++++++++++++++++++++++++++-
+ 1 file changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/msm/msm_mdss.c b/drivers/gpu/drm/msm/msm_mdss.c
+index 9087c4b29..1f7d927c2 100644
+--- a/drivers/gpu/drm/msm/msm_mdss.c
++++ b/drivers/gpu/drm/msm/msm_mdss.c
+@@ -461,8 +461,33 @@ static int __maybe_unused mdss_pm_resume(struct device *dev)
+ 	return mdss_runtime_resume(dev);
+ }
+ 
++/*
++ * A hibernation image is restored after a power cycle, by a kernel that may not
++ * have touched the display at all. The display subsystem is then still running
++ * whatever the bootloader set up, typically scanning out its framebuffer, and
++ * the restored kernel would program it on top of that. Reset it, as probe
++ * does, before resuming.
++ */
++static int __maybe_unused mdss_pm_restore(struct device *dev)
++{
++	int ret;
++
++	ret = msm_mdss_reset(dev);
++	if (ret)
++		return ret;
++
++	return mdss_pm_resume(dev);
++}
++
+ static const struct dev_pm_ops mdss_pm_ops = {
+-	SET_SYSTEM_SLEEP_PM_OPS(mdss_pm_suspend, mdss_pm_resume)
++#ifdef CONFIG_PM_SLEEP
++	.suspend = mdss_pm_suspend,
++	.resume = mdss_pm_resume,
++	.freeze = mdss_pm_suspend,
++	.thaw = mdss_pm_resume,
++	.poweroff = mdss_pm_suspend,
++	.restore = mdss_pm_restore,
++#endif
+ 	SET_RUNTIME_PM_OPS(mdss_runtime_suspend, mdss_runtime_resume, NULL)
+ };
+ 

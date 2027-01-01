@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Mon, 30 Nov 2026 14:16:42 -0500
+Subject: [PATCH 22/35] soc: qcom: icc-bwmon: start the monitor again after
+ hibernation
+
+When the system is powered off for hibernation the bandwidth monitor
+loses its configuration. After the image is restored it no longer raises
+interrupts, so its bandwidth vote stays where it was when the image was
+written, and memory bandwidth is limited from then on: on the ThinkPad
+X13s, DRAM read bandwidth stays about a third lower after a restore than
+after a normal boot.
+
+Program the monitor again on restore. Its registers come back at their
+reset values while the regmap cache still holds the values written
+before, so writes of unchanged values would not reach the hardware.
+Mark the cache dirty and sync it with the monitor disabled, then start it
+the same way as at probe.
+---
+ drivers/soc/qcom/icc-bwmon.c | 36 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 36 insertions(+)
+
+diff --git a/drivers/soc/qcom/icc-bwmon.c b/drivers/soc/qcom/icc-bwmon.c
+index 1ee9f5ce3..6d7d6bb9e 100644
+--- a/drivers/soc/qcom/icc-bwmon.c
++++ b/drivers/soc/qcom/icc-bwmon.c
+@@ -184,6 +184,8 @@ struct icc_bwmon {
+ 	int irq;
+ 
+ 	struct regmap_field *regs[F_NUM_FIELDS];
++	struct regmap *map;
++	struct regmap *global_map;
+ 	struct regmap_field *global_regs[F_NUM_GLOBAL_FIELDS];
+ 
+ 	unsigned int max_bw_kbps;
+@@ -718,6 +720,7 @@ static int bwmon_init_regmap(struct platform_device *pdev,
+ 	if (IS_ERR(map))
+ 		return dev_err_probe(dev, PTR_ERR(map),
+ 				     "failed to initialize regmap\n");
++	bwmon->map = map;
+ 
+ 	BUILD_BUG_ON(ARRAY_SIZE(msm8998_bwmon_global_reg_fields) != F_NUM_GLOBAL_FIELDS);
+ 	BUILD_BUG_ON(ARRAY_SIZE(msm8998_bwmon_reg_fields) != F_NUM_FIELDS);
+@@ -741,6 +744,7 @@ static int bwmon_init_regmap(struct platform_device *pdev,
+ 		if (IS_ERR(map))
+ 			return dev_err_probe(dev, PTR_ERR(map),
+ 					     "failed to initialize global regmap\n");
++		bwmon->global_map = map;
+ 
+ 		ret = devm_regmap_field_bulk_alloc(dev, map, bwmon->global_regs,
+ 						   bwmon->data->global_regmap_fields,
+@@ -873,12 +877,44 @@ static const struct of_device_id bwmon_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, bwmon_of_match);
+ 
++static int bwmon_restore(struct device *dev)
++{
++	struct icc_bwmon *bwmon = dev_get_drvdata(dev);
++
++	/*
++	 * The monitor loses its configuration when the system is powered off
++	 * for hibernation, and nothing raises the bandwidth vote any more
++	 * without its interrupts. Its registers come back at their reset
++	 * values, while the regmap cache still holds what was written before,
++	 * so writes of unchanged values would never reach the hardware: write
++	 * the cache back, with the monitor disabled, then start it as at
++	 * probe.
++	 */
++	disable_irq(bwmon->irq);
++	bwmon_disable(bwmon);
++	regcache_mark_dirty(bwmon->map);
++	regcache_sync(bwmon->map);
++	if (bwmon->global_map) {
++		regcache_mark_dirty(bwmon->global_map);
++		regcache_sync(bwmon->global_map);
++	}
++	bwmon_start(bwmon);
++	enable_irq(bwmon->irq);
++
++	return 0;
++}
++
++static const struct dev_pm_ops bwmon_pm_ops = {
++	.restore = bwmon_restore,
++};
++
+ static struct platform_driver bwmon_driver = {
+ 	.probe = bwmon_probe,
+ 	.remove = bwmon_remove,
+ 	.driver = {
+ 		.name = "qcom-bwmon",
+ 		.of_match_table = bwmon_of_match,
++		.pm = pm_sleep_ptr(&bwmon_pm_ops),
+ 	},
+ };
+ module_platform_driver(bwmon_driver);

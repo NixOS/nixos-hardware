@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Mon, 23 Nov 2026 21:48:00 -0500
+Subject: [PATCH 2/3] usb: typec: ucsi: reset connector state in
+ ucsi_unregister()
+
+ucsi_unregister() frees ucsi->connector but leaves the pointer, the
+notification mask and EVENT_PENDING as they were. Drivers such as
+ucsi_glink unregister and register the same struct ucsi again when the
+firmware restarts (ADSP protection-domain down/up). While ucsi_init()
+re-registers the ports, a connector change from the restarted firmware
+passes the ucsi->ntfy check in ucsi_connector_change() and indexes the
+freed connector array; the work then runs with con->port == NULL.
+
+On a ThinkPad X13s, restarting the ADSP through remoteproc:
+
+  Unable to handle kernel NULL pointer dereference at virtual address 0000000000000398
+  pc : typec_set_orientation+0x20/0x80 [typec]
+  lr : pmic_glink_ucsi_connector_status+0x64/0x98 [ucsi_glink]
+   pmic_glink_ucsi_connector_status+0x64/0x98 [ucsi_glink]
+   ucsi_handle_connector_change+0xb0/0x508 [typec_ucsi]
+
+Clear the notification mask before disabling notifications so that late
+connector changes are dropped, clear EVENT_PENDING, which a cancelled
+connector change leaves set and which would otherwise block every
+connector change after the next ucsi_init(), and clear the connector
+pointer after freeing it, as the rest of the code already treats NULL as
+"not registered".
+---
+ drivers/usb/typec/ucsi/ucsi.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/usb/typec/ucsi/ucsi.c b/drivers/usb/typec/ucsi/ucsi.c
+index 5aab8ab9f..c9563f35e 100644
+--- a/drivers/usb/typec/ucsi/ucsi.c
++++ b/drivers/usb/typec/ucsi/ucsi.c
+@@ -2407,7 +2407,12 @@ void ucsi_unregister(struct ucsi *ucsi)
+ 
+ 	ucsi_debugfs_unregister(ucsi);
+ 
+-	/* Disable notifications */
++	/*
++	 * Disable notifications. Clear the mask first so that a connector
++	 * change still in flight is dropped by ucsi_connector_change() instead
++	 * of queueing work on connectors that are about to be freed.
++	 */
++	ucsi->ntfy = 0;
+ 	ucsi->ops->async_control(ucsi, cmd);
+ 
+ 	if (!ucsi->connector)
+@@ -2419,7 +2424,11 @@ void ucsi_unregister(struct ucsi *ucsi)
+ 		lockdep_unregister_key(&ucsi->connector[i].lock_key);
+ 	}
+ 
++	/* A cancelled connector change leaves EVENT_PENDING set. */
++	clear_bit(EVENT_PENDING, &ucsi->flags);
++
+ 	kfree(ucsi->connector);
++	ucsi->connector = NULL;
+ }
+ EXPORT_SYMBOL_GPL(ucsi_unregister);
+ 

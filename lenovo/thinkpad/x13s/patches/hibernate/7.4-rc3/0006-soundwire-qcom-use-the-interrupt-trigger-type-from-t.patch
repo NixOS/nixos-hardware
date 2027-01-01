@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Wed, 25 Nov 2026 04:31:45 -0500
+Subject: [PATCH 06/35] soundwire: qcom: use the interrupt trigger type from
+ the device tree
+
+The controller interrupt is requested with IRQF_TRIGGER_RISING, which
+overrides the type described by the device tree (level high on every
+platform that describes one). The interrupt mapping keeps the changed
+type after the driver unbinds, so when the device is probed again
+of_irq_get() fails with "type mismatch, failed to map hwirq" and the
+probe fails with -EINVAL.
+
+This happens whenever the controller is unbound and bound again, for
+instance along with the ADSP that provides its clocks.
+
+Drop the flag and use the type from the device tree.
+---
+ drivers/soundwire/qcom.c | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index c31d921f6..a42db903f 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -1715,7 +1715,6 @@ static int qcom_swrm_probe(struct platform_device *pdev)
+ 
+ 	ret = devm_request_threaded_irq(dev, ctrl->irq, NULL,
+ 					qcom_swrm_irq_handler,
+-					IRQF_TRIGGER_RISING |
+ 					IRQF_ONESHOT,
+ 					"soundwire", ctrl);
+ 	if (ret) {

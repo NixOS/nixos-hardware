@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Tue, 1 Dec 2026 11:28:50 -0500
+Subject: [PATCH 33/36] Bluetooth: hci_qca: set the controller up again after
+ hibernation
+
+Restoring from hibernation follows a boot that power cycled the
+controller: it has lost its firmware and runs at the default baud rate,
+while the restored driver state describes a controller that is set up and
+runs at the operating speed. On the Lenovo ThinkPad X13s (WCN6855) the
+first commands after every restore are garbled and time out, the driver
+crashes the controller to collect a memory dump that never comes, and
+only after the memory dump timeout the hardware error recovery sets it up
+again:
+
+  Bluetooth: hci0: Frame reassembly failed (-84)
+  Bluetooth: hci0: command 0x0c01 tx timeout
+  Bluetooth: hci0: crash the soc to collect controller dump
+  ...
+  Bluetooth: hci0: clearing allocated memory due to memdump timeout
+  Bluetooth: hci0: setting up wcn6855
+
+Add a restore callback that has the core close and open a device that is
+up and whose setup is not persistent, which powers the controller on and
+sets it up from scratch. Go through the hardware error path, but mark the
+memory dump as timed out first, so that no dump is requested from a
+controller without firmware.
+---
+ drivers/bluetooth/hci_qca.c | 42 ++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 41 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/bluetooth/hci_qca.c b/drivers/bluetooth/hci_qca.c
+index 7089e9b63..4815942d8 100644
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -2775,7 +2775,47 @@ static int __maybe_unused qca_resume(struct device *dev)
+ 	return 0;
+ }
+ 
+-static SIMPLE_DEV_PM_OPS(qca_pm_ops, qca_suspend, qca_resume);
++/*
++ * Restoring from hibernation follows a boot that power cycled the controller:
++ * it has lost its firmware and runs at the default baud rate, while the image
++ * holds the state of a set-up controller. Have the core close and open the
++ * device again, which powers it on and sets it up from scratch. Do it through
++ * the hardware error path, but mark the memory dump as timed out, since there
++ * is no firmware left to collect a dump from.
++ */
++static int __maybe_unused qca_restore(struct device *dev)
++{
++	struct serdev_device *serdev = to_serdev_device(dev);
++	struct qca_serdev *qcadev = serdev_device_get_drvdata(serdev);
++	struct hci_uart *hu = &qcadev->serdev_hu;
++	struct qca_data *qca = hu->priv;
++	int ret;
++
++	ret = qca_resume(dev);
++	if (ret)
++		return ret;
++
++	if (!hu->hdev || !test_bit(HCI_UP, &hu->hdev->flags) ||
++	    !hci_test_quirk(hu->hdev, HCI_QUIRK_NON_PERSISTENT_SETUP))
++		return 0;
++
++	mutex_lock(&qca->hci_memdump_lock);
++	qca->memdump_state = QCA_MEMDUMP_TIMEOUT;
++	mutex_unlock(&qca->hci_memdump_lock);
++
++	hci_reset_dev(hu->hdev);
++
++	return 0;
++}
++
++static const struct dev_pm_ops qca_pm_ops = {
++	.suspend = pm_sleep_ptr(qca_suspend),
++	.resume = pm_sleep_ptr(qca_resume),
++	.freeze = pm_sleep_ptr(qca_suspend),
++	.thaw = pm_sleep_ptr(qca_resume),
++	.poweroff = pm_sleep_ptr(qca_suspend),
++	.restore = pm_sleep_ptr(qca_restore),
++};
+ 
+ #ifdef CONFIG_OF
+ static const struct of_device_id qca_bluetooth_of_match[] = {

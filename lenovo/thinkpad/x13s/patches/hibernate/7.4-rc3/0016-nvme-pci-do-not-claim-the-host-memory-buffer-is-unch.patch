@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Thu, 26 Nov 2026 08:31:04 -0500
+Subject: [PATCH 16/35] nvme-pci: do not claim the host memory buffer is
+ unchanged after hibernation
+
+On resume, the controller is reset and an existing host memory buffer is
+handed back with Memory Return set, which tells the controller that the
+buffer still holds what it left there. After a restore from hibernation
+that is not true: the buffer holds what it held when the image was
+created, the controller kept using it afterwards to write the image out,
+and another kernel drove the controller in between to read the image
+back.
+
+A controller that trusts those contents can stop processing commands.
+On the Lenovo ThinkPad X13s (Samsung PM9B1, 64 MiB HMB) the first admin
+command after the restore never completes, I/O stays frozen and the
+system hangs.
+
+Hand the buffer back without Memory Return after a restore.
+---
+ drivers/nvme/host/pci.c | 24 ++++++++++++++++++++----
+ 1 file changed, 20 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/nvme/host/pci.c b/drivers/nvme/host/pci.c
+index f8088d5aa..665bb6cca 100644
+--- a/drivers/nvme/host/pci.c
++++ b/drivers/nvme/host/pci.c
+@@ -329,6 +329,7 @@ struct nvme_dev {
+ 
+ 	/* host memory buffer support: */
+ 	u64 host_mem_size;
++	bool host_mem_stale;
+ 	u32 nr_host_mem_descs;
+ 	u32 host_mem_descs_size;
+ 	dma_addr_t host_mem_descs_dma;
+@@ -2955,11 +2956,12 @@ static int nvme_setup_host_mem(struct nvme_dev *dev)
+ 	 * If we already have a buffer allocated check if we can reuse it.
+ 	 */
+ 	if (dev->host_mem_descs) {
+-		if (dev->host_mem_size >= min)
+-			enable_bits |= NVME_HOST_MEM_RETURN;
+-		else
++		if (dev->host_mem_size < min)
+ 			nvme_free_host_mem(dev);
++		else if (!dev->host_mem_stale)
++			enable_bits |= NVME_HOST_MEM_RETURN;
+ 	}
++	dev->host_mem_stale = false;
+ 
+ 	if (!dev->host_mem_descs) {
+ 		if (nvme_alloc_host_mem(dev, min, preferred)) {
+@@ -4277,13 +4279,27 @@ static int nvme_simple_resume(struct device *dev)
+ 	return nvme_try_sched_reset(&ndev->ctrl);
+ }
+ 
++/*
++ * The buffer in memory now holds what it held when the hibernation image was
++ * created, but the controller kept using it afterwards to write the image out,
++ * and another kernel drove the controller to read it back. Its contents are
++ * not what the controller left there, so hand it back without Memory Return.
++ */
++static int nvme_restore(struct device *dev)
++{
++	struct nvme_dev *ndev = pci_get_drvdata(to_pci_dev(dev));
++
++	ndev->host_mem_stale = true;
++	return nvme_simple_resume(dev);
++}
++
+ static const struct dev_pm_ops nvme_dev_pm_ops = {
+ 	.suspend	= nvme_suspend,
+ 	.resume		= nvme_resume,
+ 	.freeze		= nvme_simple_suspend,
+ 	.thaw		= nvme_simple_resume,
+ 	.poweroff	= nvme_simple_suspend,
+-	.restore	= nvme_simple_resume,
++	.restore	= nvme_restore,
+ };
+ #endif /* CONFIG_PM_SLEEP */
+ 

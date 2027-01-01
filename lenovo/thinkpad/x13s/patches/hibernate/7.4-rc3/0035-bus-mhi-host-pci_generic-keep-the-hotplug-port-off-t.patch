@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Tue, 1 Dec 2026 15:58:04 -0500
+Subject: [PATCH 35/35] bus: mhi: host: pci_generic: keep the hotplug port off
+ the device during hibernation
+
+A hibernation image is restored after a power cycle, and the PCIe host
+controller is initialized again from scratch, so the device boots again
+while the restored kernel resumes. Its link goes down and up, and until
+it reaches mission mode the device may report a boot-stage identity.
+
+A hotplug-capable port takes that for a removed or replaced device. On
+a Lenovo ThinkPad X13s the Foxconn T99W175 behind the WWAN port is torn
+down at every restore, before mhi_pci_restore() gets to recover it, and
+enumerated again while still in its boot stage, as 105b:e0c1 with class
+ff0000 instead of 105b:e0c3. No driver claims that, and nothing rescans
+it once the modem is in mission mode, so it is gone until reboot:
+
+  qcom-pcie 1c10000.pcie: PCIe Gen.3 x2 link up
+  pcieport 0004:00:00.0: pciehp: Slot(0): Card not present
+  mhi mhi1: Requested to power ON
+  pcieport 0004:00:00.0: pciehp: Slot(0): Link Up
+  pci 0004:01:00.0: [105b:e0c1] type 00 class 0xff0000 PCIe Endpoint
+
+Recovering the device after a restore is already the job of
+mhi_pci_restore(). Mark the link changes of the upstream port as
+expected with pci_hp_ignore_link_change() when freezing, which happens
+before the image is created, so the mark is part of the image, and end
+the window once the recovery work has brought the device back to
+mission mode or given up. The hotplug driver then checks the link and
+the identity of the device once more, so a device that was really
+removed or replaced while the system was hibernated is still handled as
+such.
+
+The recovery work may also run while the device is still booting, with
+its link down and its config space inaccessible for a few seconds. It
+then took the device for dead and reset it, which only restarts its
+boot, and the reset of the hotplug slot ended the window above early.
+While the window is open, wait up to 15 seconds for the device to
+answer before recovering it.
+---
+ drivers/bus/mhi/host/pci_generic.c | 62 ++++++++++++++++++++++++++++++
+ 1 file changed, 62 insertions(+)
+
+diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
+index ca9ef4aaa..c69abbea9 100644
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -1106,6 +1106,7 @@ MODULE_DEVICE_TABLE(pci, mhi_pci_id_table);
+ enum mhi_pci_device_status {
+ 	MHI_PCI_DEV_STARTED,
+ 	MHI_PCI_DEV_SUSPENDED,
++	MHI_PCI_DEV_LINK_IGNORED,
+ };
+ 
+ struct mhi_pci_device {
+@@ -1273,6 +1274,58 @@ static void mhi_pci_runtime_put(struct mhi_controller *mhi_cntrl)
+ 	pm_runtime_put(mhi_cntrl->cntrl_dev);
+ }
+ 
++/*
++ * A hibernation image is restored after a power cycle, and the PCIe host is
++ * initialized again, so the device boots from scratch. While it does, the link
++ * goes down and up and the device may report a boot-stage identity, which a
++ * hotplug-capable port takes for a removed or replaced device: it unbinds us
++ * and enumerates a device that no driver claims. Recovering the device is our
++ * job here, so have the hotplug driver ignore those link changes from freeze
++ * until the device is back in mission mode, or recovery gave up. The hotplug
++ * driver checks the link and the identity again when the window closes.
++ */
++static void mhi_pci_ignore_link_change(struct mhi_pci_device *mhi_pdev)
++{
++	struct pci_dev *pdev = to_pci_dev(mhi_pdev->mhi_cntrl.cntrl_dev);
++	struct pci_dev *bridge = pci_upstream_bridge(pdev);
++
++	if (bridge && !test_and_set_bit(MHI_PCI_DEV_LINK_IGNORED, &mhi_pdev->status))
++		pci_hp_ignore_link_change(bridge);
++}
++
++static void mhi_pci_unignore_link_change(struct mhi_pci_device *mhi_pdev)
++{
++	struct pci_dev *pdev = to_pci_dev(mhi_pdev->mhi_cntrl.cntrl_dev);
++	struct pci_dev *bridge = pci_upstream_bridge(pdev);
++
++	if (bridge && test_and_clear_bit(MHI_PCI_DEV_LINK_IGNORED, &mhi_pdev->status))
++		pci_hp_unignore_link_change(bridge);
++}
++
++/*
++ * After a restore from hibernation the device may still be booting when the
++ * recovery work runs, with its link down and its config space inaccessible
++ * for a few seconds. Give it time instead of resetting it, which would only
++ * restart its boot.
++ */
++#define MHI_PCI_RESTORE_ALIVE_TIMEOUT_MS	15000
++
++static bool mhi_pci_wait_alive(struct mhi_pci_device *mhi_pdev)
++{
++	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
++	unsigned long timeout = jiffies +
++		msecs_to_jiffies(MHI_PCI_RESTORE_ALIVE_TIMEOUT_MS);
++
++	while (!mhi_pci_is_alive(mhi_cntrl)) {
++		if (!test_bit(MHI_PCI_DEV_LINK_IGNORED, &mhi_pdev->status) ||
++		    time_after(jiffies, timeout))
++			return false;
++		msleep(100);
++	}
++
++	return true;
++}
++
+ static void mhi_pci_recovery_work(struct work_struct *work)
+ {
+ 	struct mhi_pci_device *mhi_pdev = container_of(work, struct mhi_pci_device,
+@@ -1294,6 +1347,9 @@ static void mhi_pci_recovery_work(struct work_struct *work)
+ 		mhi_unprepare_after_power_down(mhi_cntrl);
+ 	}
+ 
++	if (!mhi_pci_wait_alive(mhi_pdev))
++		goto err_try_reset;
++
+ 	pci_set_power_state(pdev, PCI_D0);
+ 	pci_load_saved_state(pdev, mhi_pdev->pci_state);
+ 	pci_restore_state(pdev);
+@@ -1316,6 +1372,7 @@ static void mhi_pci_recovery_work(struct work_struct *work)
+ 	if (!pdev->is_virtfn)
+ 		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
+ 
++	mhi_pci_unignore_link_change(mhi_pdev);
+ 	return;
+ 
+ err_unprepare:
+@@ -1324,6 +1381,8 @@ static void mhi_pci_recovery_work(struct work_struct *work)
+ 	err = pci_try_reset_function(pdev);
+ 	if (err)
+ 		dev_err(&pdev->dev, "Recovery failed: %d\n", err);
++
++	mhi_pci_unignore_link_change(mhi_pdev);
+ }
+ 
+ static void health_check(struct timer_list *t)
+@@ -1759,6 +1818,9 @@ static int __maybe_unused mhi_pci_freeze(struct device *dev)
+ 		mhi_unprepare_after_power_down(mhi_cntrl);
+ 	}
+ 
++	if (!to_pci_dev(dev)->is_virtfn)
++		mhi_pci_ignore_link_change(mhi_pdev);
++
+ 	return 0;
+ }
+ 

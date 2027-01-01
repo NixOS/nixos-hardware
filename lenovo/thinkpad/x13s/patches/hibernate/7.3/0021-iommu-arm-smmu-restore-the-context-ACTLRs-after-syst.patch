@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cody McGinnis <brainwart@gmail.com>
+Date: Mon, 30 Nov 2026 10:05:43 -0500
+Subject: [PATCH 21/36] iommu/arm-smmu: restore the context ACTLRs after system
+ sleep
+
+The prefetch and TLB settings in the context bank ACTLR are written for
+each client when it is attached, after the SMMU was probed and reset.
+They are not part of the state that arm_smmu_write_context_bank()
+programs, and the implementation reset turns some of them off again:
+MMU-500 clears the prefetcher in every context bank.
+
+When the SMMU loses its state, as on restore from hibernation, resume
+therefore brings the contexts back without their client settings. On
+the Lenovo ThinkPad X13s the display context then runs without its
+prefetcher and the display controller underruns at its normal clock
+rate: the panel shows garbage until the core clock is raised far above
+what the mode needs.
+
+Keep the ACTLR with the rest of the context bank state, and put back
+what each context had in hardware before system sleep once resume has
+reset the SMMU.
+---
+ drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c |  4 ++-
+ drivers/iommu/arm/arm-smmu/arm-smmu.c      | 39 ++++++++++++++++++++++
+ drivers/iommu/arm/arm-smmu/arm-smmu.h      |  2 ++
+ 3 files changed, 44 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+index 795e8ec7e..c3d60c1b3 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+@@ -195,6 +195,7 @@ static void qcom_adreno_smmu_set_prr_bit(const void *cookie, bool set)
+ 	reg &= ~GFX_ACTLR_PRR;
+ 	if (set)
+ 		reg |= FIELD_PREP(GFX_ACTLR_PRR, 1);
++	smmu->cbs[cfg->cbndx].actlr = reg;
+ 	arm_smmu_cb_write(smmu, cfg->cbndx, ARM_SMMU_CB_ACTLR, reg);
+ 	pm_runtime_put_autosuspend(smmu->dev);
+ }
+@@ -346,7 +347,8 @@ static void qcom_smmu_set_actlr_dev(struct device *dev, struct arm_smmu_device *
+ 		return;
+ 	}
+ 
+-	arm_smmu_cb_write(smmu, cbndx, ARM_SMMU_CB_ACTLR, (unsigned long)match->data);
++	smmu->cbs[cbndx].actlr = (unsigned long)match->data;
++	arm_smmu_cb_write(smmu, cbndx, ARM_SMMU_CB_ACTLR, smmu->cbs[cbndx].actlr);
+ }
+ 
+ static int qcom_adreno_smmu_init_context(struct arm_smmu_domain *smmu_domain,
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.c b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+index 36d917cec..dd222bc47 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+@@ -648,6 +648,14 @@ void arm_smmu_write_context_bank(struct arm_smmu_device *smmu, int idx)
+ 		arm_smmu_cb_write(smmu, idx, ARM_SMMU_CB_S1_MAIR1, cb->mair[1]);
+ 	}
+ 
++	/*
++	 * Implementation specific context settings, such as prefetch, are not
++	 * part of the architected state the core keeps, but are lost with the
++	 * rest of the context bank when the SMMU loses power.
++	 */
++	if (cb->actlr)
++		arm_smmu_cb_write(smmu, idx, ARM_SMMU_CB_ACTLR, cb->actlr);
++
+ 	/* SCTLR */
+ 	reg = ARM_SMMU_SCTLR_CFIE | ARM_SMMU_SCTLR_CFRE | ARM_SMMU_SCTLR_AFE |
+ 	      ARM_SMMU_SCTLR_TRE | ARM_SMMU_SCTLR_M;
+@@ -900,6 +908,7 @@ static void arm_smmu_destroy_domain_context(struct arm_smmu_domain *smmu_domain)
+ 	 * it.
+ 	 */
+ 	smmu->cbs[cfg->cbndx].cfg = NULL;
++	smmu->cbs[cfg->cbndx].actlr = 0;
+ 	arm_smmu_write_context_bank(smmu, cfg->cbndx);
+ 
+ 	if (cfg->irptndx != ARM_SMMU_INVALID_IRPTNDX) {
+@@ -2317,6 +2326,33 @@ static int __maybe_unused arm_smmu_runtime_suspend(struct device *dev)
+ 	return 0;
+ }
+ 
++/*
++ * The reset that resume goes through, and the implementation reset in it,
++ * leave the context ACTLRs in a state the contexts in use did not have before
++ * the system went to sleep: MMU-500 turns its prefetcher off in all of them,
++ * while the clients set up after the SMMU was probed have it on. After a
++ * restore from hibernation, which power cycles the SMMU, nothing would
++ * otherwise bring the client settings back. Put back what the hardware had.
++ */
++static void arm_smmu_save_sleep_actlrs(struct arm_smmu_device *smmu)
++{
++	int i;
++
++	for (i = 0; i < smmu->num_context_banks; i++)
++		smmu->cbs[i].actlr_sleep = smmu->cbs[i].cfg ?
++			arm_smmu_cb_read(smmu, i, ARM_SMMU_CB_ACTLR) : 0;
++}
++
++static void arm_smmu_restore_sleep_actlrs(struct arm_smmu_device *smmu)
++{
++	int i;
++
++	for (i = 0; i < smmu->num_context_banks; i++)
++		if (smmu->cbs[i].cfg && smmu->cbs[i].actlr_sleep)
++			arm_smmu_cb_write(smmu, i, ARM_SMMU_CB_ACTLR,
++					  smmu->cbs[i].actlr_sleep);
++}
++
+ static int __maybe_unused arm_smmu_pm_resume(struct device *dev)
+ {
+ 	int ret;
+@@ -2332,6 +2368,8 @@ static int __maybe_unused arm_smmu_pm_resume(struct device *dev)
+ 	ret = arm_smmu_runtime_resume(dev);
+ 	if (ret)
+ 		clk_bulk_unprepare(smmu->num_clks, smmu->clks);
++	else
++		arm_smmu_restore_sleep_actlrs(smmu);
+ 
+ 	return ret;
+ }
+@@ -2344,6 +2382,7 @@ static int __maybe_unused arm_smmu_pm_suspend(struct device *dev)
+ 	if (pm_runtime_suspended(dev))
+ 		goto clk_unprepare;
+ 
++	arm_smmu_save_sleep_actlrs(smmu);
+ 	ret = arm_smmu_runtime_suspend(dev);
+ 	if (ret)
+ 		return ret;
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.h b/drivers/iommu/arm/arm-smmu/arm-smmu.h
+index 26d2e33cd..ef2387ba8 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.h
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.h
+@@ -366,6 +366,8 @@ struct arm_smmu_cb {
+ 	u64				ttbr[2];
+ 	u32				tcr[2];
+ 	u32				mair[2];
++	u32				actlr;
++	u32				actlr_sleep;
+ 	struct arm_smmu_cfg		*cfg;
+ };
+ 
