@@ -394,6 +394,7 @@
           msi-gs60 = import ./msi/gs60;
           msi-gl62 = import ./msi/gl62;
           msi-gl65-10SDR-492 = import ./msi/gl65/10SDR-492;
+          msi-gs65-9sd = import ./msi/gs65/9sd;
           msi-prestige-15-a10sc = import ./msi/prestige/15-a10sc;
           msi-z370-pc-pro = import ./msi/z370-pc-pro;
           nxp-imx8mp-evk = import ./nxp/imx8mp-evk;
