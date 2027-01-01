@@ -1,5 +1,6 @@
 {
   stdenv,
+  buildPackages,
   buildUBoot,
   fetchurl,
   fetchFromGitLab,
@@ -7,6 +8,7 @@
   bison,
 }:
 let
+  uBootRev = "72fcd4ee36e0874daac734c1195263cd9ce9d981"; # latest commit on the upstream/librem5 branch
   firmware-imx = stdenv.mkDerivation (fa: {
     pname = "firmware-imx";
     version = "8.20";
@@ -39,7 +41,7 @@ let
     };
     enableParallelBuilding = true;
     hardeningDisable = [ "all" ];
-    NIX_CFLAGS_COMPILE = "-Wno-error=array-bounds";
+    NIX_CFLAGS_COMPILE = "-Wno-error=array-bounds -Wno-error=unused-but-set-variable";
     NIX_LDFLAGS = "--no-warn-rwx-segments";
     buildFlags = [
       "PLAT=imx8mq"
@@ -52,20 +54,31 @@ let
     dontStrip = true;
   });
 
+  pythonEnv = buildPackages.python3.withPackages (ps: [
+    ps.libfdt
+    ps.setuptools
+    ps.pyelftools
+  ]);
+
   ubootLibrem5 = buildUBoot {
     version = "unstable-2025-03-25";
     defconfig = "librem5_defconfig";
+    extraMakeFlags = [ "EXTRAVERSION=-g${builtins.substring 0 8 uBootRev}" ];
     src = fetchFromGitLab {
       domain = "source.puri.sm";
       owner = "Librem5";
       repo = "uboot-imx";
-      rev = "72fcd4ee36e0874daac734c1195263cd9ce9d981"; # this is the latest commit on the upstream/librem5 branch
+      rev = uBootRev;
       hash = "sha256-ymqZPuyyZoFTaCMQIJnuNs1fV0uVwJhyQdnGwv9m9lE=";
     };
-    patches = [ ];
+    patches = [
+      ./binman-pkg_resources.patch
+      ./version-banner.patch
+    ];
     BL31 = "${arm-trusted-firmware-imx8mq}/bl31.bin";
     preConfigure = ''
       cp $BL31 .
+      export PYTHONPATH="${pythonEnv}/${pythonEnv.sitePackages}"
       cp ${firmware-imx}/* .
     '';
     preInstall = ''
