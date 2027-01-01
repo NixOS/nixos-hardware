@@ -1,3 +1,4 @@
+{ config, ... }:
 {
   imports = [
     ../../common/cpu/amd
@@ -5,5 +6,8 @@
     ../../common/pc
   ];
 
-  boot.kernelModules = [ "nct6683" ];
+  boot.extraModulePackages = [
+    config.boot.kernelPackages.nct6687d
+  ];
+  boot.kernelModules = [ "nct6687" ];
 }
