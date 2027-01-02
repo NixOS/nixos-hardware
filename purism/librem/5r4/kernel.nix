@@ -8,14 +8,14 @@ buildLinux (
   args
   // rec {
     defconfig = "librem5_defconfig";
-    version = "6.6.74-librem5";
+    version = "7.3.11-librem5";
     modDirVersion = version;
     src = fetchFromGitLab {
       domain = "source.puri.sm";
       owner = "Librem5";
       repo = "linux";
-      rev = "pureos/6.6.74pureos1";
-      hash = "sha256-qUPY+2fHVu7SFc+Uf8U7QtkQJJsE/4I1SavpLqJ/34c=";
+      rev = "pureos/7.3.11pureos1";
+      hash = "sha256-liWnvfV89HL++xQsHnlgEv7+rtmebYyJbRwWeYgqiDg=";
     };
     kernelPatches = [ ];
     # see https://github.com/NixOS/nixpkgs/pull/366004
